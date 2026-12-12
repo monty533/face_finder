@@ -14,8 +14,8 @@ training/.venv/
 .mypy_cache/
 .coverage
 htmlcov/
-training/datasets/
-training/runs/
+training/
 backend/media/
+backend/facefinder/models/trained/
 .deepface/
 training_data/
