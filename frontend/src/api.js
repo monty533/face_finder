@@ -1,4 +1,4 @@
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api";
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api";
 const ACCESS_TOKEN_KEY = "facefinder_access_token";
 const REFRESH_TOKEN_KEY = "facefinder_refresh_token";
 const DEBUG_LOGS = import.meta.env.DEV || import.meta.env.VITE_DEBUG_LOGS === "true";
