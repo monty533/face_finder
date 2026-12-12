@@ -58,3 +58,4 @@ class CreditLedgerAdmin(admin.ModelAdmin):
     list_display = ("ledger_id", "company", "credit_type", "action", "amount", "balance_after", "idempotency_key", "created_at")
     list_filter = ("credit_type", "action")
     search_fields = ("company__company_name", "idempotency_key")
+ 
