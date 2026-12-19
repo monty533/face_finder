@@ -38,8 +38,9 @@ logger = logging.getLogger(__name__)
 
 
 def verification_frontend_origin(request):
-    """Resolve the verification UI origin for local and deployed environments."""
-    if settings.DEBUG:
+    """Use the local Vite UI for loopback requests, otherwise the public host."""
+    request_host = (urlparse(f"//{request.get_host()}").hostname or "").lower()
+    if request_host in {"localhost", "127.0.0.1", "::1"}:
         return "http://localhost:5173"
     return request.build_absolute_uri("/").rstrip("/")
 
