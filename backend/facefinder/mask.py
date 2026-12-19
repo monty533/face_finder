@@ -1,11 +1,11 @@
 """Local face-mask verification using the bundled Framefind ONNX model."""
 
 import math
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 
-from .video_frames import sample_video
-from .vision_runtime import classify_crops, create_optimized_onnx_session, read_image, resolve_model_path
+from .vision_runtime import create_optimized_onnx_session, resolve_model_path
 
 
 class MaskDetectionError(Exception):
@@ -19,6 +19,8 @@ MODEL_PATH = Path(resolve_model_path(
 ))
 ROI_SIZE = 112
 MASK_CLASSES = ("with_mask", "without_mask", "incorrect_mask")
+MEAN = (0.485, 0.456, 0.406)
+STD = (0.229, 0.224, 0.225)
 MASK_THRESHOLD = 0.50
 
 
@@ -89,7 +91,21 @@ def _softmax(values, np):
     return exponentials / np.sum(exponentials)
 
 
-def _mask_result(logits, np):
+def _frame_result(frame, cv2, np, session, face_box=None):
+    crop = _face_crop(frame, cv2, face_box)
+    if crop is None:
+        return None
+
+    rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    normalized = (rgb - np.asarray(MEAN, dtype=np.float32)) / np.asarray(STD, dtype=np.float32)
+    tensor = normalized.transpose(2, 0, 1)[None, ...].astype(np.float32)
+    try:
+        input_name = session.get_inputs()[0].name
+        output_name = session.get_outputs()[0].name
+        logits = session.run([output_name], {input_name: tensor})[0].reshape(-1)
+    except Exception as error:
+        raise MaskDetectionError("Unable to evaluate the face mask in the captured media.") from error
+
     probabilities = _softmax(logits, np)
     class_index = int(np.argmax(probabilities))
     return {
@@ -99,28 +115,56 @@ def _mask_result(logits, np):
     }
 
 
-def verify_upload(upload, asset_type, face_boxes=None, *, video_frames=None, image_frame=None):
-    """Detect mask in one image or sampled video frames."""
+def _image_frames(upload, cv2, np):
+    image = cv2.imdecode(np.frombuffer(upload.read(), dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise MaskDetectionError("Unable to read the captured image for mask verification.")
+    return [image]
+
+
+def _video_frames(upload, cv2):
+    with tempfile.NamedTemporaryFile(suffix=".webm") as temporary_file:
+        for chunk in upload.chunks():
+            temporary_file.write(chunk)
+        temporary_file.flush()
+
+        capture = cv2.VideoCapture(temporary_file.name)
+        if not capture.isOpened():
+            capture.release()
+            raise MaskDetectionError("Unable to read the captured video for mask verification.")
+
+        total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total_frames <= 0:
+            total_frames = 8
+        sample_count = min(8, max(3, total_frames))
+        frame_indexes = sorted({
+            min(total_frames - 1, int(round(index * (total_frames - 1) / max(1, sample_count - 1))))
+            for index in range(sample_count)
+        })
+        frames = []
+        try:
+            for frame_index in frame_indexes:
+                capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
+                success, frame = capture.read()
+                if success and frame is not None:
+                    frames.append(frame)
+        finally:
+            capture.release()
+        return frames
+
+
+def verify_upload(upload, asset_type, face_boxes=None):
+    """Detect a mask in one image or sampled video frames."""
     cv2, np, _ = _load_dependencies()
     session = _load_session()
-    if asset_type == "image":
-        if image_frame is None:
-            image_frame = read_image(upload, cv2, np, MaskDetectionError,
-                                     "Unable to read the captured image for mask verification.")
-        frames = [image_frame]
-    else:
-        frames = video_frames if video_frames is not None else sample_video(upload, cv2, MaskDetectionError)
-
-    boxes = face_boxes or []
-    crops = (
-        _face_crop(frame, cv2, boxes[index] if index < len(boxes) else None)
-        for index, frame in enumerate(frames)
-    )
-    try:
-        outputs = classify_crops(session, crops, np, output_size=len(MASK_CLASSES))
-        results = [_mask_result(logits, np) for logits in outputs]
-    except Exception as error:
-        raise MaskDetectionError("Unable to evaluate the face mask in the captured media.") from error
+    upload.seek(0)
+    frames = _image_frames(upload, cv2, np) if asset_type == "image" else _video_frames(upload, cv2)
+    results = []
+    for index, frame in enumerate(frames):
+        face_box = face_boxes[index] if face_boxes and index < len(face_boxes) else None
+        result = _frame_result(frame, cv2, np, session, face_box)
+        if result is not None:
+            results.append(result)
     if not results:
         raise MaskDetectionError("No face was found for mask verification.")
 
