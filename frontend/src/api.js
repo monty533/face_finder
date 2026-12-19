@@ -1,4 +1,5 @@
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api";
+const MEDIA_BASE_URL = import.meta.env.VITE_MEDIA_BASE_URL || "";
 const ACCESS_TOKEN_KEY = "facefinder_access_token";
 const REFRESH_TOKEN_KEY = "facefinder_refresh_token";
 const DEBUG_LOGS = import.meta.env.DEV || import.meta.env.VITE_DEBUG_LOGS === "true";
@@ -8,7 +9,14 @@ export function mediaUrl(value) {
   if (!value) return "";
   try {
     const apiUrl = new URL(API_BASE_URL, window.location.origin);
-    return new URL(value, `${apiUrl.origin}/`).toString();
+    const devMediaUrl = new URL(window.location.origin);
+    devMediaUrl.port = "7777";
+    const mediaOrigin = MEDIA_BASE_URL
+      ? new URL(MEDIA_BASE_URL, window.location.origin).origin
+      : import.meta.env.DEV && API_BASE_URL.startsWith("/")
+        ? devMediaUrl.origin
+        : apiUrl.origin;
+    return new URL(value, `${mediaOrigin}/`).toString();
   } catch {
     return value;
   }

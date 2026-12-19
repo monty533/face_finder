@@ -1,13 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { FaceDetector, FaceLandmarker, FilesetResolver, HandLandmarker } from "@mediapipe/tasks-vision";
-import QRCode from "qrcode";
+import { useEffect, useRef, useState } from "react";
 
 import { apiRequest, apiUrl, clearTokens, getRefreshToken, mediaUrl } from "./api";
 
 const DASHBOARD_VIEW_STORAGE_KEY = "facefinder_dashboard_view";
 const DASHBOARD_VIEWS = ["logs", "credentials", "credits", "members", "audit"];
 const DATABASE_ONLY_CHECK_KEYS = ["face_center_check", "multiple_faces", "hand_on_face", "face_brightness", "is_face_upside_down"];
-const FACE_DETECTOR_WASM_URL = import.meta.env.VITE_FACE_DETECTOR_WASM_URL || "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.0/wasm";
 const FACE_DETECTOR_MODEL_URL = import.meta.env.VITE_FACE_DETECTOR_MODEL_URL || "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite";
 const FACE_LANDMARKER_MODEL_URL = import.meta.env.VITE_FACE_LANDMARKER_MODEL_URL || "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 const HAND_LANDMARKER_MODEL_URL = import.meta.env.VITE_HAND_LANDMARKER_MODEL_URL || "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
@@ -15,6 +12,26 @@ const DEFAULT_CAPTURE_POLICY = {
   minimum_consecutive_passes: 3,
   thresholds: { too_far: 0.25, too_close: 0.35, rotation: 10, dark_check: 60 },
 };
+const EYE_ASPECT_RATIO_MINIMUM = 0.16;
+const INITIAL_CHECKS = { faceCount: null, failures: ["no_face"], consecutivePasses: 0, allPassed: false };
+let visionTasksPromise;
+const visionModelPromises = new Map();
+
+// Effects can be replaced before the request starts (including StrictMode).
+function loadForView(path, onSuccess, onError) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  queueMicrotask(async () => {
+    if (signal.aborted) return;
+    try {
+      const data = await apiRequest(path, { signal });
+      if (!signal.aborted) onSuccess(data);
+    } catch (error) {
+      if (!signal.aborted) onError(error);
+    }
+  });
+  return () => controller.abort();
+}
 
 function capturePolicyFromSession(policy) {
   const source = policy && typeof policy === "object" ? policy : {};
@@ -48,6 +65,30 @@ async function createVisionModel(Model, vision, options) {
   }
 }
 
+function loadVisionTasks() {
+  if (!visionTasksPromise) {
+    visionTasksPromise = import("./vision")
+      .then(({ loadVisionRuntime }) => loadVisionRuntime())
+      .catch((error) => {
+        visionTasksPromise = null;
+        throw error;
+      });
+  }
+  return visionTasksPromise;
+}
+
+function loadVisionModel(Model, vision, options) {
+  const key = `${Model.name}:${JSON.stringify(options)}`;
+  if (!visionModelPromises.has(key)) {
+    const modelPromise = createVisionModel(Model, vision, options).catch((error) => {
+      visionModelPromises.delete(key);
+      throw error;
+    });
+    visionModelPromises.set(key, modelPromise);
+  }
+  return visionModelPromises.get(key);
+}
+
 function pixelBoundingBox(detection, video) {
   const box = detection?.boundingBox;
   if (!box || !video.videoWidth || !video.videoHeight) return null;
@@ -65,12 +106,15 @@ function pixelBoundingBox(detection, video) {
 function faceSizeRatio(detection, video, landmarks) {
   const box = pixelBoundingBox(detection, video);
   const detectionRatio = box ? Math.max(box.width / video.videoWidth, box.height / video.videoHeight) : 0;
-  const points = landmarks?.filter((point) => Number.isFinite(point?.x) && Number.isFinite(point?.y));
-  if (!points?.length) return detectionRatio;
-  const minX = Math.min(...points.map((point) => point.x));
-  const maxX = Math.max(...points.map((point) => point.x));
-  const minY = Math.min(...points.map((point) => point.y));
-  const maxY = Math.max(...points.map((point) => point.y));
+  if (!landmarks?.length) return detectionRatio;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const point of landmarks) {
+    if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) continue;
+    minX = Math.min(minX, point.x);
+    maxX = Math.max(maxX, point.x);
+    minY = Math.min(minY, point.y);
+    maxY = Math.max(maxY, point.y);
+  }
   const landmarkRatio = Math.max(maxX - minX, maxY - minY);
   return landmarkRatio > 0 ? Math.min(detectionRatio || landmarkRatio, landmarkRatio) : detectionRatio;
 }
@@ -89,25 +133,56 @@ function faceIsCentered(detection, video) {
     && left >= 0.03 && right <= 0.97 && top >= 0.03 && bottom <= 0.97;
 }
 
-function faceBrightness(video, detection, canvas) {
-  const box = pixelBoundingBox(detection, video);
-  if (!box || !canvas) return null;
-  const size = 64;
-  canvas.width = size;
-  canvas.height = size;
+function createBrightnessContext() {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 64;
   const context = canvas.getContext("2d", { willReadFrequently: true });
-  if (!context) return null;
+  return context ? { context, samples: [], isDark: true, darkFrames: 0, brightFrames: 0 } : null;
+}
+
+function faceBrightness(video, detection, context) {
+  const box = pixelBoundingBox(detection, video);
+  if (!box || !context?.context) return null;
+  const canvasContext = context.context;
+  const size = canvasContext.canvas.width;
   const insetX = box.width * 0.15;
   const insetY = box.height * 0.15;
   const sourceX = Math.max(0, Math.min(video.videoWidth - 1, box.originX + insetX));
   const sourceY = Math.max(0, Math.min(video.videoHeight - 1, box.originY + insetY));
   const sourceWidth = Math.max(1, Math.min(video.videoWidth - sourceX, box.width - insetX * 2));
   const sourceHeight = Math.max(1, Math.min(video.videoHeight - sourceY, box.height - insetY * 2));
-  context.drawImage(video, sourceX, sourceY, sourceWidth, sourceHeight, 0, 0, size, size);
-  const pixels = context.getImageData(0, 0, size, size).data;
+  canvasContext.drawImage(video, sourceX, sourceY, sourceWidth, sourceHeight, 0, 0, size, size);
+  const pixels = canvasContext.getImageData(0, 0, size, size).data;
   let total = 0;
   for (let index = 0; index < pixels.length; index += 4) total += (0.299 * pixels[index]) + (0.587 * pixels[index + 1]) + (0.114 * pixels[index + 2]);
-  return total / Math.max(1, pixels.length / 4);
+  context.samples.push(total / Math.max(1, pixels.length / 4));
+  if (context.samples.length > 5) context.samples.shift();
+  const orderedSamples = [...context.samples].sort((first, second) => first - second);
+  return orderedSamples[Math.floor(orderedSamples.length / 2)];
+}
+
+function faceIsTooDark(brightness, context, threshold) {
+  if (brightness === null || !context || context.samples.length < 3) {
+    if (context) context.isDark = true;
+    return true;
+  }
+
+  if (context.isDark) {
+    context.brightFrames = brightness >= threshold + 5 ? context.brightFrames + 1 : 0;
+    context.darkFrames = 0;
+    if (context.brightFrames >= 3) {
+      context.isDark = false;
+      context.brightFrames = 0;
+    }
+  } else {
+    context.darkFrames = brightness < threshold - 5 ? context.darkFrames + 1 : 0;
+    context.brightFrames = 0;
+    if (context.darkFrames >= 3) {
+      context.isDark = true;
+      context.darkFrames = 0;
+    }
+  }
+  return context.isDark;
 }
 
 function landmarkDistance(first, second) {
@@ -123,22 +198,34 @@ function blendshapeScore(result, names) {
   return Number.isFinite(score) ? score : null;
 }
 
-function eyeAspectRatio(landmarks, indices) {
+function eyeAspectRatio(landmarks, indices, video) {
   const points = indices.map((index) => landmarks?.[index]);
   if (points.some((point) => !point)) return null;
-  const horizontal = landmarkDistance(points[0], points[3]);
+  const width = Number(video?.videoWidth) || 1;
+  const height = Number(video?.videoHeight) || 1;
+  const pixelDistance = (first, second) => Math.hypot(
+    (first.x - second.x) * width,
+    (first.y - second.y) * height,
+  );
+  const horizontal = pixelDistance(points[0], points[3]);
   if (!horizontal) return null;
-  return (landmarkDistance(points[1], points[5]) + landmarkDistance(points[2], points[4])) / (2 * horizontal);
+  return (pixelDistance(points[1], points[5]) + pixelDistance(points[2], points[4])) / (2 * horizontal);
 }
 
-function eyesAreClosed(landmarks, faceBlendshapes) {
+function eyesAreClosed(landmarks, faceBlendshapes, video) {
+  const leftRatio = eyeAspectRatio(landmarks, [33, 160, 158, 133, 153, 144], video);
+  const rightRatio = eyeAspectRatio(landmarks, [263, 387, 385, 362, 380, 373], video);
+  if (leftRatio !== null && rightRatio !== null) {
+    return leftRatio < EYE_ASPECT_RATIO_MINIMUM || rightRatio < EYE_ASPECT_RATIO_MINIMUM;
+  }
+
+  // Blendshape blink scores are less reliable with glasses, glare, and
+  // partially occluded landmarks. Use them only when geometric eye ratios
+  // cannot be measured, and require a stronger score to avoid false alerts.
   const leftBlink = blendshapeScore(faceBlendshapes, ["eyeBlinkLeft"]);
   const rightBlink = blendshapeScore(faceBlendshapes, ["eyeBlinkRight"]);
-  if (leftBlink !== null && rightBlink !== null) return Math.max(leftBlink, rightBlink) >= 0.35;
-  const leftRatio = eyeAspectRatio(landmarks, [33, 160, 158, 133, 153, 144]);
-  const rightRatio = eyeAspectRatio(landmarks, [263, 387, 385, 362, 380, 373]);
-  if (leftRatio === null || rightRatio === null) return null;
-  return leftRatio < 0.16 || rightRatio < 0.16;
+  if (leftBlink !== null && rightBlink !== null) return Math.max(leftBlink, rightBlink) >= 0.65;
+  return null;
 }
 
 function mouthIsOpen(landmarks, faceBlendshapes) {
@@ -219,12 +306,13 @@ function handTouchesFace(handResult, detection, video) {
   });
 }
 
-function evaluateCaptureChecks({ detections, faceLandmarks, facialTransformationMatrix, faceBlendshapes, handLandmarks, video, policy, brightnessCanvas }) {
+function evaluateCaptureChecks({ detections, faceLandmarks, facialTransformationMatrix, faceBlendshapes, handLandmarks, video, policy, brightnessContext }) {
   const thresholds = policy.thresholds;
   const checks = policy.checks;
   const failures = [];
-  const faceCount = detections.length;
+  const faceCount = Math.max(detections.length, faceLandmarks?.faceLandmarks?.length || 0);
   if (!faceCount) return { faceCount, failures: ["no_face"] };
+  if (checks.multiple_faces && faceCount > 1) return { faceCount, failures: ["multiple_faces"] };
   const detection = detections[0];
   const landmarks = faceLandmarks?.faceLandmarks?.[0];
   if (checks.face_center_check && !faceIsCentered(detection, video)) failures.push("face_center");
@@ -237,16 +325,17 @@ function evaluateCaptureChecks({ detections, faceLandmarks, facialTransformation
   if (checks.is_face_upside_down && orientation.upsideDown) failures.push("face_upside_down");
   if (orientation.rotation > Number(thresholds.rotation)) failures.push("rotation");
   if (checks.eyes_open_strict) {
-    const eyesClosed = eyesAreClosed(landmarks, faceBlendshapes);
-    if (eyesClosed === null || eyesClosed) failures.push("eyes_open_strict");
+    const eyesClosed = eyesAreClosed(landmarks, faceBlendshapes, video);
+    if (eyesClosed === true) failures.push("eyes_open_strict");
+    else if (eyesClosed === null) failures.push("eyes_check_unavailable");
   }
   if (checks.open_mouth) {
     const mouthOpen = mouthIsOpen(landmarks, faceBlendshapes);
     if (mouthOpen === null || mouthOpen) failures.push("open_mouth");
   }
   if (checks.face_brightness) {
-    const brightness = faceBrightness(video, detection, brightnessCanvas);
-    if (brightness === null || brightness < Number(thresholds.dark_check)) failures.push("face_brightness");
+    const brightness = faceBrightness(video, detection, brightnessContext);
+    if (faceIsTooDark(brightness, brightnessContext, Number(thresholds.dark_check))) failures.push("face_brightness");
   }
   if (checks.hand_on_face && handTouchesFace(handLandmarks, detection, video)) failures.push("hand_on_face");
   return { faceCount, failures };
@@ -256,6 +345,7 @@ function capturePolicyMessage(checkResult) {
   const firstFailure = checkResult.failures[0];
   return {
     no_face: "No face detected. Please ensure your face is fully visible and properly lit, then try again.",
+    multiple_faces: "Multiple faces detected. Please ensure only one face is visible.",
     face_center: "Face not centered. Please align your face within the frame and ensure proper lighting.",
     too_close: "Face is too close to the camera. Please move slightly backward.",
     too_far: "Face is too far from the camera. Please move slightly closer.",
@@ -263,6 +353,8 @@ function capturePolicyMessage(checkResult) {
     face_upside_down: "Please keep your face upright.",
     face_orientation_unavailable: "Please look directly at the camera and keep your head upright.",
     eyes_open_strict: "Please keep both eyes open and look at the camera.",
+    eyes_check_pending: "Hold still while we verify that both eyes are open.",
+    eyes_check_unavailable: "Unable to check your eyes clearly. Please face the camera with both eyes visible.",
     open_mouth: "Please close your mouth and keep a neutral expression.",
     hand_on_face: "Please remove your hand from your face.",
     face_brightness: "Face is too dark. Please improve the lighting.",
@@ -587,26 +679,24 @@ function VerificationScreen({ hash }) {
   const [qrExpiresAt, setQrExpiresAt] = useState(null);
   const [qrExpiresIn, setQrExpiresIn] = useState(null);
   const [qrJourneyActive, setQrJourneyActive] = useState(false);
-  const faceDetectorRef = useRef(null);
-  const faceLandmarkerRef = useRef(null);
-  const handLandmarkerRef = useRef(null);
-  const detectionFrameRef = useRef(null);
   const autoCaptureTriggeredRef = useRef(false);
-  const [faceCount, setFaceCount] = useState(null);
   const [faceDetectionState, setFaceDetectionState] = useState("idle");
-  const [captureChecks, setCaptureChecks] = useState({ faceCount: null, failures: ["no_face"], consecutivePasses: 0, allPassed: false });
+  const [captureChecks, setCaptureChecks] = useState(INITIAL_CHECKS);
+  const latestChecks = useRef(INITIAL_CHECKS);
+  const liveChecksActive = captureState === "ready" || captureState === "recording";
   // Keep the public verification journey light by default on every page load.
   // The toggle still changes the theme for the current session, but a reload
   // starts from the predictable light theme again.
   const [theme, setTheme] = useState("light");
 
   useEffect(() => {
-    let disposed = false;
     const qrQuery = qrUid ? `?qr_uid=${encodeURIComponent(qrUid)}` : "";
-    apiRequest(`/backend/get_transaction_information/${encodeURIComponent(hash)}/${qrQuery}`)
-      .then((response) => {
-        if (disposed) return;
+    return loadForView(
+      `/backend/get_transaction_information/${encodeURIComponent(hash)}/${qrQuery}`,
+      (response) => {
         const sessionData = response?.data || response;
+        // Fetch the vision code while the browser handles camera/location permission.
+        loadVisionTasks().catch(() => {});
         setSession(sessionData);
         // A reload starts the main URL at its normal capture screen. QR state
         // is intentionally local to the QR generated in this browser tab.
@@ -616,13 +706,12 @@ function VerificationScreen({ hash }) {
         setQrExpiresIn(null);
         setQrJourneyActive(false);
         setSessionState("ready");
-      })
-      .catch((error) => {
-        if (disposed) return;
+      },
+      (error) => {
         setSessionError(error.message || "This verification session is invalid or expired.");
         setSessionState("error");
-      });
-    return () => { disposed = true; };
+      },
+    );
   }, [hash, qrUid]);
 
   useEffect(() => {
@@ -772,9 +861,9 @@ function VerificationScreen({ hash }) {
   }, [capturePreviewUrl, cameraState, qrJourneyActive]);
 
   useEffect(() => {
-    if (qrJourneyActive || cameraState !== "ready" || !videoRef.current) {
-      setFaceCount(null);
-      setCaptureChecks({ faceCount: null, failures: ["no_face"], consecutivePasses: 0, allPassed: false });
+    latestChecks.current = INITIAL_CHECKS;
+    setCaptureChecks(INITIAL_CHECKS);
+    if (!liveChecksActive || qrJourneyActive || !session || (session.check_location && locationState !== "allowed") || !videoRef.current) {
       setFaceDetectionState("idle");
       return undefined;
     }
@@ -783,41 +872,48 @@ function VerificationScreen({ hash }) {
     const needsFaceLandmarker = policy.checks.is_face_upside_down
       || policy.checks.eyes_open_strict
       || policy.checks.open_mouth
+      || policy.checks.multiple_faces
       || Number(policy.thresholds.rotation) > 0;
     const needsHandLandmarker = policy.checks.hand_on_face;
-    const brightnessCanvas = policy.checks.face_brightness ? document.createElement("canvas") : null;
+    const brightnessContext = policy.checks.face_brightness ? createBrightnessContext() : null;
+    const video = videoRef.current;
+    const useVideoFrames = typeof video.requestVideoFrameCallback === "function";
+    let frameId;
+    const scheduleFrame = (callback) => {
+      frameId = useVideoFrames
+        ? video.requestVideoFrameCallback(callback)
+        : window.requestAnimationFrame(callback);
+    };
     let disposed = false;
-    let detector;
-    let faceLandmarker;
-    let handLandmarker;
     let lastDetectionAt = 0;
     let lastDetectorTimestamp = 0;
+    let lastVideoTime = -1;
     let consecutivePasses = 0;
-    setFaceCount(null);
-    setCaptureChecks({ faceCount: null, failures: ["no_face"], consecutivePasses: 0, allPassed: false });
+    let closedEyeFrameStreak = 0;
     setFaceDetectionState("loading");
 
     async function startFaceDetection() {
       try {
-        const vision = await FilesetResolver.forVisionTasks(FACE_DETECTOR_WASM_URL);
-        [detector, faceLandmarker, handLandmarker] = await Promise.all([
-          createVisionModel(FaceDetector, vision, {
+        const { vision, FaceDetector, FaceLandmarker, HandLandmarker } = await loadVisionTasks();
+        if (disposed) return;
+        const [detector, faceLandmarker, handLandmarker] = await Promise.all([
+          loadVisionModel(FaceDetector, vision, {
             baseOptions: { modelAssetPath: FACE_DETECTOR_MODEL_URL },
             runningMode: "VIDEO",
-            minDetectionConfidence: 0.5,
+            minDetectionConfidence: policy.checks.multiple_faces ? 0.25 : 0.35,
             minSuppressionThreshold: 0.3,
           }),
-          needsFaceLandmarker ? createVisionModel(FaceLandmarker, vision, {
+          needsFaceLandmarker ? loadVisionModel(FaceLandmarker, vision, {
             baseOptions: { modelAssetPath: FACE_LANDMARKER_MODEL_URL },
             runningMode: "VIDEO",
-            numFaces: 2,
-            minFaceDetectionConfidence: 0.5,
-            minFacePresenceConfidence: 0.5,
+            numFaces: policy.checks.multiple_faces ? 5 : 1,
+            minFaceDetectionConfidence: policy.checks.multiple_faces ? 0.35 : 0.5,
+            minFacePresenceConfidence: policy.checks.multiple_faces ? 0.35 : 0.5,
             minTrackingConfidence: 0.5,
-            outputFaceBlendshapes: true,
+            outputFaceBlendshapes: Boolean(policy.checks.eyes_open_strict || policy.checks.open_mouth),
             outputFacialTransformationMatrixes: true,
           }) : Promise.resolve(null),
-          needsHandLandmarker ? createVisionModel(HandLandmarker, vision, {
+          needsHandLandmarker ? loadVisionModel(HandLandmarker, vision, {
             baseOptions: { modelAssetPath: HAND_LANDMARKER_MODEL_URL },
             runningMode: "VIDEO",
             numHands: 2,
@@ -828,30 +924,26 @@ function VerificationScreen({ hash }) {
         ]);
 
         if (disposed) {
-          detector.close();
-          faceLandmarker?.close();
-          handLandmarker?.close();
           return;
         }
 
-        faceDetectorRef.current = detector;
-        faceLandmarkerRef.current = faceLandmarker;
-        handLandmarkerRef.current = handLandmarker;
         setFaceDetectionState("ready");
 
         const detectFrame = (timestamp) => {
           if (disposed) return;
-          const video = videoRef.current;
-          if (video && video.readyState >= 2 && video.videoWidth && timestamp - lastDetectionAt >= 140) {
+          if (video.readyState >= 2 && video.videoWidth && video.currentTime !== lastVideoTime && timestamp - lastDetectionAt >= 140) {
+            lastVideoTime = video.currentTime;
             lastDetectionAt = timestamp;
             try {
               const detectorTimestamp = Math.max(lastDetectorTimestamp + 1, Math.round(timestamp));
               const result = detector.detectForVideo(video, detectorTimestamp);
               const hasFace = Boolean(result.detections?.length);
-              const landmarks = hasFace ? faceLandmarker?.detectForVideo(video, detectorTimestamp) : null;
-              const hands = hasFace ? handLandmarker?.detectForVideo(video, detectorTimestamp) : null;
+              const multiple = policy.checks.multiple_faces && result.detections?.length > 1;
+              const landmarks = hasFace && !multiple ? faceLandmarker?.detectForVideo(video, detectorTimestamp) : null;
+              const hands = hasFace && !multiple && !(policy.checks.multiple_faces && landmarks?.faceLandmarks?.length > 1)
+                ? handLandmarker?.detectForVideo(video, detectorTimestamp) : null;
               lastDetectorTimestamp = detectorTimestamp;
-              const checks = evaluateCaptureChecks({
+              const evaluatedChecks = evaluateCaptureChecks({
                 detections: result.detections || [],
                 faceLandmarks: landmarks,
                 facialTransformationMatrix: landmarks?.facialTransformationMatrixes?.[0],
@@ -859,47 +951,60 @@ function VerificationScreen({ hash }) {
                 handLandmarks: hands,
                 video,
                 policy,
-                brightnessCanvas,
+                brightnessContext,
               });
+              const eyeWasReportedClosed = evaluatedChecks.failures.includes("eyes_open_strict");
+              closedEyeFrameStreak = eyeWasReportedClosed ? closedEyeFrameStreak + 1 : 0;
+              const checks = eyeWasReportedClosed && closedEyeFrameStreak < 3
+                ? {
+                  ...evaluatedChecks,
+                  failures: [
+                    ...evaluatedChecks.failures.filter((failure) => failure !== "eyes_open_strict"),
+                    "eyes_check_pending",
+                  ],
+                }
+                : evaluatedChecks;
               const checksPassed = checks.failures.length === 0;
               consecutivePasses = checksPassed ? consecutivePasses + 1 : 0;
               const stableChecksPassed = checksPassed && consecutivePasses >= policy.minimum_consecutive_passes;
               const nextChecks = { ...checks, consecutivePasses, allPassed: stableChecksPassed };
-              setFaceCount((currentCount) => currentCount === checks.faceCount ? currentCount : checks.faceCount);
-              setCaptureChecks(nextChecks);
+              const previous = latestChecks.current;
+              latestChecks.current = nextChecks;
+              // The exact streak goes into the upload. Only visible changes need a render.
+              if (previous.faceCount !== nextChecks.faceCount || previous.allPassed !== nextChecks.allPassed
+                || previous.failures.length !== nextChecks.failures.length
+                || previous.failures.some((failure, i) => failure !== nextChecks.failures[i])) {
+                setCaptureChecks(nextChecks);
+              }
             } catch (error) {
               console.warn("[FaceFinder] capture_checks_failed", error);
               setFaceDetectionState("error");
-              setFaceCount(null);
-              setCaptureChecks({ faceCount: null, failures: ["checks_unavailable"], consecutivePasses: 0, allPassed: false });
+              latestChecks.current = { ...INITIAL_CHECKS, failures: ["checks_unavailable"] };
+              setCaptureChecks(latestChecks.current);
+              return;
             }
           }
-          detectionFrameRef.current = window.requestAnimationFrame(detectFrame);
+          scheduleFrame(detectFrame);
         };
 
-        detectionFrameRef.current = window.requestAnimationFrame(detectFrame);
+        scheduleFrame(detectFrame);
       } catch (error) {
         if (disposed) return;
         console.warn("[FaceFinder] capture_checks_unavailable", error);
         setFaceDetectionState("error");
-        setFaceCount(null);
-        setCaptureChecks({ faceCount: null, failures: ["checks_unavailable"], consecutivePasses: 0, allPassed: false });
+        setCaptureChecks({ ...INITIAL_CHECKS, failures: ["checks_unavailable"] });
       }
     }
 
     startFaceDetection();
     return () => {
       disposed = true;
-      if (detectionFrameRef.current) window.cancelAnimationFrame(detectionFrameRef.current);
-      detectionFrameRef.current = null;
-      if (faceDetectorRef.current === detector) faceDetectorRef.current = null;
-      if (faceLandmarkerRef.current === faceLandmarker) faceLandmarkerRef.current = null;
-      if (handLandmarkerRef.current === handLandmarker) handLandmarkerRef.current = null;
-      detector?.close();
-      faceLandmarker?.close();
-      handLandmarker?.close();
+      if (frameId !== undefined) {
+        if (useVideoFrames) video.cancelVideoFrameCallback(frameId);
+        else window.cancelAnimationFrame(frameId);
+      }
     };
-  }, [cameraState, session, qrJourneyActive]);
+  }, [session, locationState, qrJourneyActive, liveChecksActive]);
 
   useEffect(() => () => {
     window.clearTimeout(recordingTimerRef.current);
@@ -933,7 +1038,7 @@ function VerificationScreen({ hash }) {
     ));
   }
 
-  async function submitCapture(captures, checks = captureChecks) {
+  async function submitCapture(captures, checks) {
     const coordinates = await getLocation();
     setCaptureState("uploading");
     const capturePath = `/backend/verification/${encodeURIComponent(session.transaction_id)}/capture/`;
@@ -1001,14 +1106,14 @@ function VerificationScreen({ hash }) {
     }, "image/jpeg", .92));
   }
 
-  async function captureImage() {
+  async function captureImage(checks) {
     const { blob, filename } = await captureImageBlob();
     const captures = [{ blob, fieldName: "image", filename }];
     const previewUrl = URL.createObjectURL(blob);
     pendingCaptureRef.current = {
       captures,
       previewUrl,
-      captureChecks,
+      captureChecks: checks,
     };
     setCapturePreviewUrl(previewUrl);
     setCapturePreviewType("image");
@@ -1017,7 +1122,7 @@ function VerificationScreen({ hash }) {
     setCameraState("captured");
   }
 
-  async function captureVideo(initialImage = null) {
+  async function captureVideo(checks, initialImage = null) {
     const stream = streamRef.current;
     if (!stream) throw new Error("Camera is not ready yet.");
     if (typeof MediaRecorder === "undefined") throw new Error("This browser does not support video recording.");
@@ -1057,7 +1162,7 @@ function VerificationScreen({ hash }) {
         pendingCaptureRef.current = {
           captures,
           previewUrl,
-          captureChecks,
+          captureChecks: checks,
         };
         setCapturePreviewUrl(previewUrl);
         setCapturePreviewType("video");
@@ -1080,16 +1185,17 @@ function VerificationScreen({ hash }) {
 
   async function capture() {
     const locationReady = !session.check_location || locationState === "allowed";
-    if (!locationReady || cameraState !== "ready" || faceDetectionState !== "ready" || !captureChecks.allPassed || captureState === "recording" || captureState === "uploading") return;
+    const checks = latestChecks.current;
+    if (!locationReady || cameraState !== "ready" || faceDetectionState !== "ready" || !checks.allPassed || captureState !== "ready") return;
     setCaptureError("");
     try {
       if (isEnabled(session.capture_image) && isEnabled(session.capture_video)) {
         // Capture the image first. This preserves the requested dual-flow
         // order: image checks must pass before recording the video.
         const image = await captureImageBlob();
-        await captureVideo(image);
-      } else if (isEnabled(session.capture_video)) await captureVideo();
-      else await captureImage();
+        await captureVideo(checks, image);
+      } else if (isEnabled(session.capture_video)) await captureVideo(checks);
+      else await captureImage(checks);
     } catch (error) {
       // Keep the failed capture in an explicit error state.  Returning to
       // `ready` here makes the Capture button look usable while the previous
@@ -1104,6 +1210,7 @@ function VerificationScreen({ hash }) {
     if (!pendingCapture || captureState === "uploading" || submittingCaptureRef.current) return;
     submittingCaptureRef.current = true;
     setCaptureError("");
+    setCaptureState("uploading");
     try {
       await submitCapture(pendingCapture.captures, pendingCapture.captureChecks);
     } catch (error) {
@@ -1132,15 +1239,23 @@ function VerificationScreen({ hash }) {
   }
 
   useEffect(() => {
-    const autoCaptureEnabled = Boolean(session?.video_with_auto_capture ?? session?.auto_capture);
-    const autoCaptureReady = Boolean(session && cameraState === "ready" && (!session.check_location || locationState === "allowed") && faceDetectionState === "ready" && captureChecks.allPassed);
-    if (!autoCaptureEnabled || !autoCaptureReady || captureState !== "ready" || autoCaptureTriggeredRef.current) return;
+    const autoCaptureEnabled = isEnabled(session?.video_with_auto_capture ?? session?.auto_capture);
+    const videoCaptureEnabled = isEnabled(session?.capture_video);
+    const autoCaptureReady = Boolean(session && autoCaptureEnabled && videoCaptureEnabled && cameraState === "ready" && (!session.check_location || locationState === "allowed") && faceDetectionState === "ready" && captureChecks.allPassed);
+    if (!autoCaptureReady || captureState !== "ready" || autoCaptureTriggeredRef.current) return;
     autoCaptureTriggeredRef.current = true;
     capture().catch((error) => {
       setCaptureState("error");
       setCaptureError(error.message || "Unable to capture verification.");
     });
   }, [session, cameraState, locationState, faceDetectionState, captureChecks.allPassed, captureState]);
+
+  useEffect(() => {
+    const autoSubmitEnabled = isEnabled(session?.video_with_auto_capture ?? session?.auto_capture)
+      && isEnabled(session?.capture_video);
+    if (!autoSubmitEnabled || captureState !== "pending" || !pendingCaptureRef.current) return;
+    void submitPendingCapture();
+  }, [session, captureState]);
 
   function cancelVerification() {
     streamRef.current?.getTracks().forEach((track) => track.stop());
@@ -1150,7 +1265,10 @@ function VerificationScreen({ hash }) {
   async function generateQr() {
     setQrLoading(true);
     try {
-      const response = await apiRequest(`/backend/verification/${encodeURIComponent(hash)}/qr/`, { method: "POST" });
+      const [{ default: QRCode }, response] = await Promise.all([
+        import("qrcode"),
+        apiRequest(`/backend/verification/${encodeURIComponent(hash)}/qr/`, { method: "POST" }),
+      ]);
       const qr = response?.data || response;
       const dataUrl = await QRCode.toDataURL(qr.url, {
         errorCorrectionLevel: "M",
@@ -1220,7 +1338,9 @@ function VerificationScreen({ hash }) {
   const verificationStatus = captureState === "error"
     ? captureError || "Unable to complete capture. Please retake."
     : captureState === "pending"
-    ? captureResultMessage
+    ? isEnabled(session.video_with_auto_capture ?? session.auto_capture) && isEnabled(session.capture_video)
+      ? "Capture complete. Submitting automatically…"
+      : captureResultMessage
     : captureState === "captured"
       ? captureResultMessage
         : captureState === "recording"
@@ -1244,6 +1364,8 @@ function VerificationScreen({ hash }) {
                           : "Hold still while we verify your face…";
   const verificationStatusClass = captureState === "error"
     ? "verification-status error"
+    : captureChecks.failures.includes("eyes_check_pending")
+      ? "verification-status checking"
     : !recordingWarning && (captureState === "recording" || captureState === "pending" || captureState === "captured" || captureReady)
       ? "verification-status passed"
       : "verification-status";
@@ -1255,7 +1377,7 @@ function VerificationScreen({ hash }) {
         ? "Uploading…"
         : locationState === "checking"
           ? "Waiting for location…"
-          : faceCount === 0
+          : captureChecks.faceCount === 0
             ? "Face required"
             : faceDetectionState !== "ready"
               ? "Preparing…"
@@ -1289,10 +1411,12 @@ function VerificationScreen({ hash }) {
       <section className="verification-camera-panel verification-card">
         <CameraFrame cameraState={displayedCameraState} cameraError={cameraError} videoRef={videoRef} checksPassed={captureState === "recording" ? captureChecks.allPassed : captureReady} previewUrl={capturePreviewUrl} previewType={capturePreviewType} isRecording={captureState === "recording"} recordingDuration={recordingDuration} />
         <p className={verificationStatusClass}>{verificationStatus}</p>
-        {captureError && <p className="camera-help">{captureError}</p>}
+        {captureError && captureState !== "error" && <p className="camera-help">{captureError}</p>}
         <div className={captureState === "captured" || captureState === "error" ? "capture-actions single" : "capture-actions"}>
           {captureState === "pending"
-            ? <><button className="retake-button" onClick={retakeCapture}>Retake</button><button className="primary-button capture-submit-button" onClick={submitPendingCapture}>Submit</button></>
+            ? isEnabled(session.video_with_auto_capture ?? session.auto_capture) && isEnabled(session.capture_video)
+              ? <><button className="retake-button" onClick={retakeCapture}>Retake</button><button className="primary-button capture-submit-button" disabled>Submitting…</button></>
+              : <><button className="retake-button" onClick={retakeCapture}>Retake</button><button className="primary-button capture-submit-button" onClick={submitPendingCapture}>Submit</button></>
             : captureState === "captured" || captureState === "error"
               ? <button className="retake-button" onClick={retakeCapture}>Retake</button>
               : <><button className="cancel-button" onClick={cancelVerification} disabled={captureState === "uploading"}>Cancel</button><button className={captureState === "recording" ? "capture-button recording" : captureActionReady ? "capture-button active valid" : "capture-button"} onClick={capture} disabled={!captureActionReady}>{captureLabel}</button></>}
@@ -1350,8 +1474,8 @@ function LogsView({ logs, total, filters, setFilters, applyFilters, downloadLogs
   const pageNumbers = Array.from({ length: Math.max(0, lastPage - firstPage + 1) }, (_, index) => firstPage + index);
 
   return <>
-    <PageHeader title="IPV Logs" description="Review verification transactions for your company." action={<button className="secondary-button" onClick={downloadLogs}>Download CSV</button>} />
-    <section className="filter-card"><div className="form-grid three"><Field label="From date" type="date" value={filters.from} onChange={(event) => setFilters((current) => ({ ...current, from: event.target.value }))} /><Field label="To date" type="date" value={filters.to} onChange={(event) => setFilters((current) => ({ ...current, to: event.target.value }))} /><label className="field"><span>Status</span><select value={filters.status} onChange={(event) => selectStatus(event.target.value)}><option value="">All statuses</option><option value="captured">Captured</option><option value="initiated">Initiated</option><option value="failed">Failed</option></select></label></div><div className="filter-actions"><button className="primary-button compact" onClick={applyFilters}>Apply filter</button><button className="secondary-button compact" onClick={() => { const nextFilters = { from: "", to: "", status: "captured" }; setFilters(nextFilters); applyFilters(nextFilters); }}>Clear filter</button></div></section>
+    <PageHeader title="IPV Logs" description="Review verification transactions for your company." action={<button className="secondary-button" onClick={downloadLogs} disabled={loading}>Download CSV</button>} />
+    <section className="filter-card"><div className="form-grid three"><Field label="From date" type="date" value={filters.from} onChange={(event) => setFilters((current) => ({ ...current, from: event.target.value }))} /><Field label="To date" type="date" value={filters.to} onChange={(event) => setFilters((current) => ({ ...current, to: event.target.value }))} /><label className="field"><span>Status</span><select value={filters.status} onChange={(event) => selectStatus(event.target.value)}><option value="">All statuses</option><option value="captured">Captured</option><option value="initiated">Initiated</option><option value="failed">Failed</option></select></label></div><div className="filter-actions"><button className="primary-button compact" onClick={() => applyFilters()}>Apply filter</button><button className="secondary-button compact" onClick={() => { const nextFilters = { from: "", to: "", status: "captured" }; setFilters(nextFilters); applyFilters(nextFilters); }}>Clear filter</button></div></section>
     <section className="table-card logs-card"><div className="table-heading logs-table-heading"><div className="segmented" role="tablist" aria-label="Transaction status"><button type="button" role="tab" aria-selected={filters.status === "captured"} className={filters.status === "captured" ? "selected" : ""} onClick={() => selectStatus("captured")}>Captured</button><button type="button" role="tab" aria-selected={filters.status === "initiated"} className={filters.status === "initiated" ? "selected" : ""} onClick={() => selectStatus("initiated")}>Initiated</button></div><div className="logs-heading-actions"><strong>Total: {total.toLocaleString()}</strong><label className="audit-page-size"><span>Rows per page</span><select value={pagination.page_size} onChange={(event) => onPageSizeChange(Number(event.target.value))} disabled={loading}><option value="10">10</option><option value="25">25</option><option value="50">50</option></select></label></div></div><div className="table-scroll"><table><thead><tr><th>Transaction ID</th><th>Latitude</th><th>Longitude</th><th>Status</th><th>Date &amp; time</th><th>Media</th></tr></thead><tbody>{loading ? <tr><td colSpan="6" className="empty">Loading transactions…</td></tr> : logs.length === 0 ? <tr><td colSpan="6" className="empty">No transactions found.</td></tr> : logs.map((item) => <tr key={item.transaction_pk}><td className="mono">{item.transaction_id}</td><td>{item.latitude || "—"}</td><td>{item.longitude || "—"}</td><td><span className={`status ${item.status}`}>{item.status}</span></td><td>{new Date(item.created_at).toLocaleString()}</td><td className="actions">{item.image_url ? <a href={mediaUrl(item.image_url)} target="_blank" rel="noreferrer">Image</a> : <span>—</span>}{item.video_url ? <a href={mediaUrl(item.video_url)} target="_blank" rel="noreferrer">Video</a> : <span>—</span>}</td></tr>)}</tbody></table></div><div className="audit-pagination logs-pagination"><span className="audit-range">Showing <strong>{pageStart}–{pageEnd}</strong> of <strong>{pagination.total.toLocaleString()}</strong> transactions</span><div className="pagination-controls"><button className="page-button page-arrow" onClick={() => onPageChange(pagination.page - 1)} disabled={loading || !pagination.has_previous} aria-label="Previous page">‹</button>{pageNumbers.map((page) => <button className={page === pagination.page ? "page-button selected" : "page-button"} key={page} onClick={() => onPageChange(page)} disabled={loading}>{page}</button>)}<button className="page-button page-arrow" onClick={() => onPageChange(pagination.page + 1)} disabled={loading || !pagination.has_next} aria-label="Next page">›</button></div></div></section>
   </>;
 }
@@ -1493,70 +1617,82 @@ function AuditView({ auditLogs, pagination, onPageChange, onPageSizeChange, load
   </>;
 }
 
+const DEFAULT_FILTERS = { from: "", to: "", status: "captured" };
+const DEFAULT_PAGE = { page: 1, page_size: 10 };
+const EMPTY_PAGE = { ...DEFAULT_PAGE, total: 0, page_count: 1, has_previous: false, has_next: false };
+const VIEW_PATHS = {
+  logs: "/transactions/", audit: "/audit_logs/", members: "/members/",
+  credentials: "/credentials/", credits: "/credits/",
+};
+
 function Dashboard({ session, onLogout }) {
   const [activeView, setActiveView] = useState(() => {
     const storedView = window.localStorage.getItem(DASHBOARD_VIEW_STORAGE_KEY);
     return DASHBOARD_VIEWS.includes(storedView) ? storedView : "logs";
   });
   const [summary, setSummary] = useState(null);
-  const [logs, setLogs] = useState([]);
-  const [total, setTotal] = useState(0);
-  const [logsPageSize, setLogsPageSize] = useState(10);
-  const [logsPagination, setLogsPagination] = useState({ total: 0, page: 1, page_size: 10, page_count: 1, has_previous: false, has_next: false });
+  const [summaryError, setSummaryError] = useState("");
+  const [filters, setFilters] = useState(DEFAULT_FILTERS);
+  const [logQuery, setLogQuery] = useState({ ...DEFAULT_PAGE, status: "captured" });
+  const [auditQuery, setAuditQuery] = useState(DEFAULT_PAGE);
+  const [logsPagination, setLogsPagination] = useState(EMPTY_PAGE);
+  const [auditPagination, setAuditPagination] = useState(EMPTY_PAGE);
   const [credentials, setCredentials] = useState([]);
-  const [members, setMembers] = useState([]);
-  const [auditLogs, setAuditLogs] = useState([]);
-  const [auditPageSize, setAuditPageSize] = useState(10);
-  const [auditPagination, setAuditPagination] = useState({ total: 0, page: 1, page_size: 10, page_count: 1, has_previous: false, has_next: false });
-  const [creditLedger, setCreditLedger] = useState([]);
-  const [filters, setFilters] = useState({ from: "", to: "", status: "captured" });
   const [credentialForm, setCredentialForm] = useState(emptyCredential);
+  const [members, setMembers] = useState([]);
+  const [creditLedger, setCreditLedger] = useState([]);
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [viewError, setViewError] = useState("");
+  const [fetching, setFetching] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const loading = fetching || saving;
+  const query = activeView === "logs" ? logQuery : activeView === "audit" ? auditQuery : null;
+  const logs = logsPagination.transactions || [];
 
-  async function loadAll() {
-    setError("");
-    try {
-      const [summaryData, transactionData, credentialData, memberData, auditData, creditsData] = await Promise.all([apiRequest("/dashboard/summary/"), apiRequest(`/transactions/?status=captured&page=1&page_size=${logsPageSize}`), apiRequest("/credentials/"), apiRequest("/members/"), apiRequest(`/audit_logs/?page=1&page_size=${auditPageSize}`), apiRequest("/credits/")]);
-      setSummary(summaryData); setLogs(transactionData.transactions); setTotal(transactionData.total); setLogsPageSize(transactionData.page_size || logsPageSize); setLogsPagination({ total: transactionData.total || 0, page: transactionData.page || 1, page_size: transactionData.page_size || logsPageSize, page_count: transactionData.page_count || 1, has_previous: Boolean(transactionData.has_previous), has_next: Boolean(transactionData.has_next) }); setCredentials(credentialData.credentials); setCredentialForm(credentialData.credentials[0] ? credentialFormFromData(credentialData.credentials[0]) : emptyCredential); setMembers(memberData.members); setAuditLogs(auditData.audit_logs); setAuditPagination({ total: auditData.total || 0, page: auditData.page || 1, page_size: auditData.page_size || auditPageSize, page_count: auditData.page_count || 1, has_previous: Boolean(auditData.has_previous), has_next: Boolean(auditData.has_next) }); setCreditLedger(creditsData.ledger || []);
-    } catch (requestError) {
-      setError(requestError.message || "Unable to load dashboard.");
-    }
-  }
+  useEffect(() => loadForView("/dashboard/summary/", setSummary, (requestError) => {
+    setSummaryError(requestError.message || "Unable to load dashboard totals.");
+  }), []);
 
-  async function loadAuditPage(nextPage = 1, nextPageSize = auditPageSize) {
-    setLoading(true); setError("");
-    try {
-      const data = await apiRequest(`/audit_logs/?page=${nextPage}&page_size=${nextPageSize}`);
-      setAuditLogs(data.audit_logs || []);
-      setAuditPageSize(data.page_size || nextPageSize);
-      setAuditPagination({ total: data.total || 0, page: data.page || nextPage, page_size: data.page_size || nextPageSize, page_count: data.page_count || 1, has_previous: Boolean(data.has_previous), has_next: Boolean(data.has_next) });
-    } catch (requestError) {
-      setError(requestError.message || "Unable to load audit logs.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => { loadAll(); }, []);
   useEffect(() => {
     window.localStorage.setItem(DASHBOARD_VIEW_STORAGE_KEY, activeView);
-  }, [activeView]);
+    setError("");
+    setViewError("");
+    setFetching(true);
+    const path = VIEW_PATHS[activeView] + (query ? `?${new URLSearchParams(query)}` : "");
+    return loadForView(path, (data) => {
+      if (activeView === "logs") setLogsPagination(data);
+      if (activeView === "audit") setAuditPagination(data);
+      if (activeView === "members") setMembers(data.members || []);
+      if (activeView === "credentials") {
+        setCredentials(data.credentials || []);
+        setCredentialForm(data.credentials?.[0] ? credentialFormFromData(data.credentials[0]) : emptyCredential);
+      }
+      if (activeView === "credits") {
+        setCreditLedger(data.ledger || []);
+        setSummary((current) => current && {
+          ...current,
+          face_verification_credits: data.face_verification_credits,
+          video_verification_credits: data.video_verification_credits,
+        });
+      }
+      setFetching(false);
+    }, (requestError) => {
+      setViewError(requestError.message || "Unable to load this section.");
+      setFetching(false);
+    });
+  }, [activeView, query]);
 
-  async function applyFilters(nextFilters = filters, nextPage = 1, nextPageSize = logsPageSize) {
-    setLoading(true); setError("");
-    const params = new URLSearchParams();
-    if (nextFilters.from) params.set("from", nextFilters.from);
-    if (nextFilters.to) params.set("to", nextFilters.to);
-    if (nextFilters.status) params.set("status", nextFilters.status);
-    params.set("page", String(nextPage));
-    params.set("page_size", String(nextPageSize));
-    try { const data = await apiRequest(`/transactions/?${params.toString()}`); setLogs(data.transactions || []); setTotal(data.total || 0); setLogsPageSize(data.page_size || nextPageSize); setLogsPagination({ total: data.total || 0, page: data.page || nextPage, page_size: data.page_size || nextPageSize, page_count: data.page_count || 1, has_previous: Boolean(data.has_previous), has_next: Boolean(data.has_next) }); } catch (requestError) { setError(requestError.message || "Unable to load transactions."); } finally { setLoading(false); }
+  function applyFilters(nextFilters = filters, page = 1, pageSize = logQuery.page_size) {
+    const params = { page, page_size: pageSize };
+    if (nextFilters.from) params.from = nextFilters.from;
+    if (nextFilters.to) params.to = nextFilters.to;
+    if (nextFilters.status) params.status = nextFilters.status;
+    setLogQuery(params);
   }
 
 
   async function saveCredential(nextForm = credentialForm) {
-    setLoading(true); setError("");
+    setSaving(true); setError("");
     try {
       const payload = {
         ...nextForm,
@@ -1570,48 +1706,52 @@ function Dashboard({ session, onLogout }) {
     } catch (requestError) {
       setError(requestError.message || "Unable to save credential settings.");
     } finally {
-      setLoading(false);
+      setSaving(false);
     }
   }
 
   async function rechargeCredits(values) {
-    setLoading(true); setError("");
+    setSaving(true); setError("");
     try {
       await apiRequest("/companies/credits/recharge/", {
         method: "POST",
         body: JSON.stringify({ face_verification_credits: values.face, video_verification_credits: values.video }),
       });
       const [summaryData, creditsData] = await Promise.all([apiRequest("/dashboard/summary/"), apiRequest("/credits/")]);
-      setSummary(summaryData); setCreditLedger(creditsData.ledger || []);
+      setSummary(summaryData);
+      setSummaryError("");
+      setCreditLedger(creditsData.ledger || []);
       return true;
     } catch (requestError) {
       setError(requestError.message || "Unable to recharge credits.");
     } finally {
-      setLoading(false);
+      setSaving(false);
     }
   }
 
   async function refreshCredits() {
-    setLoading(true); setError("");
+    setSaving(true); setError("");
     try {
       const [summaryData, creditsData] = await Promise.all([apiRequest("/dashboard/summary/"), apiRequest("/credits/")]);
-      setSummary(summaryData); setCreditLedger(creditsData.ledger || []);
+      setSummary(summaryData);
+      setSummaryError("");
+      setCreditLedger(creditsData.ledger || []);
     } catch (requestError) {
       setError(requestError.message || "Unable to refresh credits.");
     } finally {
-      setLoading(false);
+      setSaving(false);
     }
   }
 
   async function rotateCredential(credentialId) {
-    setLoading(true); setError("");
+    setSaving(true); setError("");
     try {
       const result = await apiRequest(`/credentials/${credentialId}/rotate/`, { method: "POST" });
       setCredentials((current) => current.map((item) => item.credential_id === credentialId ? result.credential : item));
     } catch (requestError) {
       setError(requestError.message || "Unable to rotate client secret.");
     } finally {
-      setLoading(false);
+      setSaving(false);
     }
   }
 
@@ -1626,15 +1766,28 @@ function Dashboard({ session, onLogout }) {
     const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); const anchor = document.createElement("a"); anchor.href = url; anchor.download = "ipv-logs.csv"; anchor.click(); URL.revokeObjectURL(url);
   }
 
-  const content = useMemo(() => {
+  function renderView() {
+    if (fetching && !query) return <p role="status">Loading…</p>;
+    if (viewError && !query) return null;
     if (activeView === "credentials") return <CredentialsViewManaged credentials={credentials} form={credentialForm} setForm={setCredentialForm} saveCredential={saveCredential} rotateCredential={rotateCredential} loading={loading} error={error} canEdit={canEditCredentials} canRotate={canRotateCredentials} />;
     if (activeView === "credits") return <CreditsView credits={{ face: summary?.face_verification_credits || 0, video: summary?.video_verification_credits || 0 }} ledger={creditLedger} refreshCredits={refreshCredits} rechargeCredits={rechargeCredits} loading={loading} canRecharge={canResetCredentials} />;
     if (activeView === "members") return <MembersView members={members} />;
-    if (activeView === "audit") return <AuditView auditLogs={auditLogs} pagination={auditPagination} onPageChange={(page) => loadAuditPage(page)} onPageSizeChange={(pageSize) => loadAuditPage(1, pageSize)} loading={loading} />;
-    return <LogsView logs={logs} total={total} filters={filters} setFilters={setFilters} applyFilters={applyFilters} downloadLogs={downloadLogs} loading={loading} pagination={logsPagination} onPageChange={(page) => applyFilters(filters, page)} onPageSizeChange={(pageSize) => applyFilters(filters, 1, pageSize)} />;
-  }, [activeView, credentials, credentialForm, members, auditLogs, auditPagination, auditPageSize, creditLedger, logs, logsPagination, logsPageSize, total, filters, loading, error, summary, canEditCredentials, canRotateCredentials, canResetCredentials]);
+    if (activeView === "audit") return <AuditView
+      auditLogs={auditPagination.audit_logs || []} pagination={auditPagination} loading={loading}
+      onPageChange={(page) => setAuditQuery({ ...auditQuery, page })}
+      onPageSizeChange={(page_size) => setAuditQuery({ page: 1, page_size })}
+    />;
+    return <LogsView
+      logs={logs} total={logsPagination.total} filters={filters} setFilters={setFilters} applyFilters={applyFilters}
+      downloadLogs={downloadLogs} loading={loading} pagination={logsPagination}
+      onPageChange={(page) => setLogQuery({ ...logQuery, page })}
+      onPageSizeChange={(page_size) => setLogQuery({ ...logQuery, page: 1, page_size })}
+    />;
+  }
 
-  return <div className="console-shell"><Sidebar activeView={activeView} setActiveView={setActiveView} session={session} onLogout={onLogout} /><main className="console-main"><header className="console-header"><Brand /><div className="company-chip"><span className="avatar">{session.company.company_name.slice(0, 1).toUpperCase()}</span><span>{session.company.company_name}</span></div></header><div className="console-content">{error && activeView !== "credentials" && activeView !== "members" && <div className="error global-error">{error}</div>}{summary && <div className="summary-strip"><div><span>Workspace</span><strong>{summary.company.company_name}</strong></div><div><span>Transactions</span><strong>{summary.transactions}</strong></div><div><span>Captured</span><strong>{summary.captured}</strong></div><div><span>Credentials</span><strong>{summary.credentials}</strong></div><div><span>Face credits</span><strong>{summary.face_verification_credits}</strong></div><div><span>Video credits</span><strong>{summary.video_verification_credits}</strong></div></div>}{content}</div></main></div>;
+  const globalError = viewError || (activeView !== "credentials" && error) || summaryError;
+
+  return <div className="console-shell"><Sidebar activeView={activeView} setActiveView={setActiveView} session={session} onLogout={onLogout} /><main className="console-main"><header className="console-header"><Brand /><div className="company-chip"><span className="avatar">{session.company.company_name.slice(0, 1).toUpperCase()}</span><span>{session.company.company_name}</span></div></header><div className="console-content">{globalError && <div className="error global-error">{globalError}</div>}{summary && <div className="summary-strip"><div><span>Workspace</span><strong>{summary.company.company_name}</strong></div><div><span>Transactions</span><strong>{summary.transactions}</strong></div><div><span>Captured</span><strong>{summary.captured}</strong></div><div><span>Credentials</span><strong>{summary.credentials}</strong></div><div><span>Face credits</span><strong>{summary.face_verification_credits}</strong></div><div><span>Video credits</span><strong>{summary.video_verification_credits}</strong></div></div>}{renderView()}</div></main></div>;
 }
 
 export default function App() {
@@ -1649,8 +1802,10 @@ export default function App() {
       setChecking(false);
       return undefined;
     }
-    apiRequest("/auth/me/").then(setSession).catch(() => { }).finally(() => setChecking(false));
-    return undefined;
+    return loadForView("/auth/me/", (data) => {
+      setSession(data);
+      setChecking(false);
+    }, () => setChecking(false));
   }, [verificationHash, isVerificationResult]);
 
   if (verificationHash) return <VerificationScreen hash={verificationHash} />;

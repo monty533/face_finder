@@ -1935,3 +1935,185 @@ button:disabled { cursor: wait; opacity: .62; }
 .verification-page.theme-dark .verification-status.error {
   color: #ff8792 !important;
 }
+
+/* Final visual polish for the public verification screen. */
+.verification-page .verification-card,
+.verification-page .qr-panel {
+  border-radius: 30px !important;
+  box-shadow:
+    0 28px 64px rgba(35, 64, 104, .12),
+    0 3px 8px rgba(35, 64, 104, .035),
+    inset 0 1px 0 rgba(255, 255, 255, .86);
+  transition: transform .24s ease, box-shadow .24s ease, border-color .24s ease;
+}
+.verification-page .verification-card:hover,
+.verification-page .qr-panel:hover {
+  transform: translateY(-3px);
+  box-shadow:
+    0 34px 76px rgba(35, 64, 104, .15),
+    0 4px 10px rgba(35, 64, 104, .04),
+    inset 0 1px 0 rgba(255, 255, 255, .9);
+}
+.verification-page .verification-camera-panel::after,
+.verification-page .qr-panel::after {
+  border: 1px solid rgba(111, 151, 211, .2);
+  font-size: 8px;
+  font-weight: 900;
+}
+.verification-page .camera-stage::before {
+  border-radius: 42px;
+  background: radial-gradient(circle, rgba(255, 255, 255, .25), transparent 68%);
+}
+.verification-page .camera-ring {
+  filter: drop-shadow(0 0 16px rgba(220, 44, 68, .19));
+}
+.verification-page .camera-ring.valid {
+  filter: drop-shadow(0 0 18px rgba(32, 188, 119, .3));
+}
+.verification-page .verification-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  width: min(100%, 500px);
+  min-height: 44px;
+  padding: 9px 15px;
+  border: 1px solid rgba(230, 72, 89, .16);
+  border-radius: 14px;
+  color: #c6283b;
+  background: linear-gradient(120deg, rgba(255, 242, 244, .96), rgba(255, 248, 249, .88));
+  box-shadow: 0 7px 18px rgba(198, 40, 59, .055);
+  font-size: 14px;
+  line-height: 1.45;
+}
+.verification-page .verification-status::before {
+  display: grid;
+  flex: 0 0 21px;
+  place-items: center;
+  width: 21px;
+  height: 21px;
+  border-radius: 50%;
+  color: #fff;
+  background: #e15a68;
+  content: "!";
+  font-size: 13px;
+  font-weight: 900;
+}
+.verification-page .verification-status.passed {
+  border-color: rgba(27, 169, 119, .17);
+  color: #087b58;
+  background: linear-gradient(120deg, rgba(235, 255, 247, .96), rgba(247, 255, 251, .9));
+  box-shadow: 0 7px 18px rgba(27, 169, 119, .055);
+}
+.verification-page .verification-status.passed::before {
+  background: #18a975;
+  content: "✓";
+}
+.verification-page .verification-status.error {
+  border-color: rgba(220, 38, 38, .2);
+  color: #b42332 !important;
+  background: linear-gradient(120deg, #fff0f2, #fff8f8);
+}
+.verification-page .capture-actions button {
+  min-height: 49px;
+  border-radius: 15px;
+  font-size: 14px;
+  font-weight: 850;
+}
+.verification-page .cancel-button {
+  border-color: rgba(220, 58, 76, .42);
+  color: #d63348;
+  background: rgba(255, 255, 255, .86);
+}
+.verification-page .retake-button {
+  border-color: rgba(67, 117, 190, .35);
+  color: #356cad;
+  background: rgba(255, 255, 255, .88);
+}
+.verification-page .retake-button:hover:not(:disabled) {
+  border-color: rgba(67, 117, 190, .62);
+  color: #245b9f;
+  background: #f2f7ff;
+}
+.verification-page .capture-button.active.valid,
+.verification-page .capture-submit-button {
+  color: #fff;
+  background: linear-gradient(110deg, #14966b, #20bd87 62%, #39c997);
+  box-shadow: 0 12px 24px rgba(24, 166, 116, .23);
+}
+.verification-page .capture-actions button:disabled {
+  cursor: progress;
+  opacity: .7;
+  transform: none;
+}
+.verification-page .generate-button {
+  box-shadow: 0 13px 25px rgba(33, 101, 189, .22);
+}
+.verification-page .generate-button:focus-visible,
+.verification-page .verification-theme-toggle:focus-visible,
+.verification-page .capture-actions button:focus-visible {
+  outline: 3px solid rgba(56, 130, 235, .38);
+  outline-offset: 3px;
+}
+.verification-page.theme-dark .verification-card,
+.verification-page.theme-dark .qr-panel {
+  box-shadow:
+    0 32px 78px rgba(0, 0, 0, .34),
+    0 3px 9px rgba(0, 0, 0, .14),
+    inset 0 1px 0 rgba(255, 255, 255, .055);
+}
+.verification-page.theme-dark .verification-card:hover,
+.verification-page.theme-dark .qr-panel:hover {
+  box-shadow:
+    0 38px 88px rgba(0, 0, 0, .4),
+    0 4px 12px rgba(0, 0, 0, .18),
+    inset 0 1px 0 rgba(255, 255, 255, .07);
+}
+.verification-page.theme-dark .verification-status {
+  border-color: rgba(255, 112, 130, .2);
+  color: #ffb2bb;
+  background: linear-gradient(120deg, rgba(91, 32, 49, .48), rgba(57, 27, 44, .4));
+}
+.verification-page.theme-dark .verification-status.passed {
+  border-color: rgba(46, 211, 157, .2);
+  color: #a7f2d5;
+  background: linear-gradient(120deg, rgba(13, 78, 66, .42), rgba(15, 52, 55, .38));
+}
+.verification-page.theme-dark .cancel-button,
+.verification-page.theme-dark .retake-button {
+  color: #ffc0c7;
+  background: rgba(24, 39, 62, .92);
+}
+.verification-page.theme-dark .retake-button {
+  border-color: rgba(129, 174, 234, .34);
+  color: #bdd7ff;
+}
+.verification-page.theme-dark .retake-button:hover:not(:disabled) {
+  border-color: rgba(129, 174, 234, .62);
+  background: rgba(34, 57, 89, .96);
+}
+.verification-page.theme-dark .verification-status.error {
+  color: #ffb1bb !important;
+  background: linear-gradient(120deg, rgba(91, 32, 49, .56), rgba(57, 27, 44, .48));
+}
+@media (max-width: 780px) {
+  .verification-page .verification-card:hover,
+  .verification-page .qr-panel:hover { transform: none; }
+}
+.verification-page .verification-status.checking {
+  border-color: rgba(65, 128, 211, .2);
+  color: #37669f;
+  background: linear-gradient(120deg, #eff6ff, #f8fbff);
+  box-shadow: 0 7px 18px rgba(65, 128, 211, .06);
+}
+.verification-page .verification-status.checking::before {
+  background: #4a83ce;
+  content: "…";
+  font-size: 15px;
+  line-height: 1;
+}
+.verification-page.theme-dark .verification-status.checking {
+  border-color: rgba(112, 169, 246, .22);
+  color: #c5dcff;
+  background: linear-gradient(120deg, rgba(27, 58, 98, .62), rgba(20, 43, 73, .56));
+}
