@@ -1529,6 +1529,8 @@ function credentialControlItems(item) {
 
 function CredentialsViewManaged({ credentials, form, setForm, saveCredential, rotateCredential, loading, error, canEdit, canRotate }) {
   const [editingCredential, setEditingCredential] = useState(null);
+  const [copyFeedback, setCopyFeedback] = useState("");
+  const copyFeedbackTimer = useRef(null);
   const toggleFields = [
     ["capture_image", "Capture image"], ["capture_video", "Capture video"], ["auto_capture", "Video auto capture"], ["check_location", "Check location"],
     ["check_spoofing", "Spoofing"], ["glasses_detection", "Glasses"],
@@ -1540,8 +1542,49 @@ function CredentialsViewManaged({ credentials, form, setForm, saveCredential, ro
     ["is_active", "Active credential"],
   ];
   const disabled = !canEdit;
-  function copyValue(value) {
-    if (value && navigator.clipboard) navigator.clipboard.writeText(value);
+  useEffect(() => () => window.clearTimeout(copyFeedbackTimer.current), []);
+
+  async function copyValue(value, label) {
+    if (!value) {
+      setCopyFeedback(`${label} is unavailable.`);
+      return;
+    }
+
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(String(value));
+        copied = true;
+      }
+    } catch {
+      // Clipboard permissions may reject access on HTTP or managed browsers.
+    }
+
+    if (!copied) {
+      const field = document.createElement("textarea");
+      field.value = String(value);
+      field.setAttribute("readonly", "");
+      field.style.position = "fixed";
+      field.style.top = "0";
+      field.style.left = "-9999px";
+      document.body.appendChild(field);
+      field.focus();
+      field.select();
+      field.setSelectionRange(0, field.value.length);
+      try {
+        copied = document.execCommand("copy");
+      } catch {
+        copied = false;
+      } finally {
+        field.remove();
+      }
+    }
+
+    setCopyFeedback(copied
+      ? `${label} copied to clipboard.`
+      : `Could not copy ${label.toLowerCase()}. Please select and copy it manually.`);
+    window.clearTimeout(copyFeedbackTimer.current);
+    copyFeedbackTimer.current = window.setTimeout(() => setCopyFeedback(""), 3000);
   }
   function editCredential(item) {
     setForm(credentialFormFromData(item));
@@ -1569,14 +1612,15 @@ function CredentialsViewManaged({ credentials, form, setForm, saveCredential, ro
     <PageHeader title="Credentials" description="Manage secure verification credentials and enabled capabilities." action={<span className="credential-count-pill">{credentials.length} {credentials.length === 1 ? "credential" : "credentials"}</span>} />
     <section className="credential-card-grid">
       {credentials.length === 0 ? <div className="form-card credential-empty-state">No credentials found.</div> : credentials.map((item, index) => <article className="credential-node-card" key={item.credential_id}>
-        <div className="credential-node-header"><div className="credential-node-identity"><span className="credential-key-icon">⌕</span><div><small>CREDENTIAL NODE #{index + 1}</small><strong>{item.client_id}</strong></div><button className="icon-copy-button" title="Copy client ID" onClick={() => copyValue(item.client_id)}>⧉</button></div><div className="credential-node-actions"><button className="icon-action-button" title="Edit credential" onClick={() => editCredential(item)}>☷</button>{canRotate && <button className="icon-action-button" title="Rotate secret" onClick={() => rotateCredential(item.credential_id)} disabled={loading}>↗</button>}</div></div>
+        <div className="credential-node-header"><div className="credential-node-identity"><span className="credential-key-icon">⌕</span><div><small>CREDENTIAL NODE #{index + 1}</small><strong>{item.client_id}</strong></div><button type="button" className="icon-copy-button" title="Copy client ID" aria-label="Copy client ID" onClick={() => copyValue(item.client_id, "Client ID")}>⧉</button></div><div className="credential-node-actions"><button className="icon-action-button" title="Edit credential" onClick={() => editCredential(item)}>☷</button>{canRotate && <button className="icon-action-button" title="Rotate secret" onClick={() => rotateCredential(item.credential_id)} disabled={loading}>↗</button>}</div></div>
         <div className="credential-node-badges"><span className={`status ${item.is_active ? "captured" : "failed"}`}>{item.is_active ? "✓ Active" : "Disabled"}</span><span className="credential-profile-pill">▱ DEFAULT · CLASSIC</span></div>
-        <div className="credential-detail-box"><div><small>CLIENT SECRET</small><strong>{item.client_secret || "Protected"}</strong></div><button className="icon-copy-button" title="Copy client secret" onClick={() => copyValue(item.client_secret)}>⧉</button></div>
+        <div className="credential-detail-box"><div><small>CLIENT SECRET</small><strong>{item.client_secret || "Protected"}</strong></div><button type="button" className="icon-copy-button" title={item.client_secret ? "Copy client secret" : "Client secret unavailable"} aria-label="Copy client secret" onClick={() => copyValue(item.client_secret, "Client secret")} disabled={!item.client_secret}>⧉</button></div>
         <div className="credential-detail-box"><div><small>↗ REDIRECT URL</small><strong>{item.redirect_url || "Not configured"}</strong></div></div>
         <div className="credential-controls-title">VERIFICATION CONTROLS</div>
         <div className="credential-controls-grid">{credentialControlItems(item).map(([key, label, enabled]) => <span className={`credential-control ${enabled ? "enabled" : "disabled"}`} key={key}><b>{enabled ? "✓" : "○"}</b>{label}</span>)}</div>
       </article>)}
     </section>
+    {copyFeedback && <div className="credential-copy-feedback" role="status" aria-live="polite">{copyFeedback}</div>}
     {editingCredential && <div className="credential-modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !loading) setEditingCredential(null); }}><section id="credential-settings" className="form-card credential-editor-card credential-modal" role="dialog" aria-modal="true" aria-labelledby="edit-credentials-title">
       <div className="credential-modal-header"><h2 id="edit-credentials-title">Edit Credentials</h2><button className="credential-modal-close" onClick={() => setEditingCredential(null)} disabled={loading} aria-label="Close edit credentials">×</button></div>
       <div className="credential-modal-body">
