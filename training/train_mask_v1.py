@@ -167,32 +167,32 @@ class FaceMaskDataset(Dataset):
         self.training = training
         self.seed = seed
         self.return_index = return_index
-        # Decode and resize each annotated crop once. Re-reading hundreds of
-        # PNGs for every epoch makes CPU-only training needlessly slow.
-        image_cache: dict[Path, np.ndarray] = {}
-        self.crops: list[np.ndarray] = []
-        for record in records:
-            image = image_cache.get(record.image_path)
+        # Keep only the small crops. Decode each source once, even if its
+        # annotations are interleaved, and preserve the teacher's row order.
+        by_source = defaultdict(list)
+        for index, record in enumerate(records):
+            by_source[record.image_path].append(index)
+        self.crops = np.empty((len(records), INPUT_SIZE, INPUT_SIZE, 3), dtype=np.uint8)
+        for path, indices in by_source.items():
+            image = cv2.imread(str(path), cv2.IMREAD_COLOR)
             if image is None:
-                image = cv2.imread(str(record.image_path), cv2.IMREAD_COLOR)
-                if image is None:
-                    raise RuntimeError(f"Unable to read {record.image_path}")
-                image_cache[record.image_path] = image
-            crop = _square_crop(image, record.box, context=1.35)
-            crop = cv2.resize(crop, (INPUT_SIZE, INPUT_SIZE), interpolation=cv2.INTER_AREA)
-            self.crops.append(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+                raise RuntimeError(f"Unable to read {path}")
+            for index in indices:
+                crop = _square_crop(image, records[index].box, context=1.35)
+                crop = cv2.resize(crop, (INPUT_SIZE, INPUT_SIZE), interpolation=cv2.INTER_AREA)
+                cv2.cvtColor(crop, cv2.COLOR_BGR2RGB, dst=self.crops[index])
 
     def __len__(self) -> int:
         return len(self.records)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
         record = self.records[index]
-        crop = self.crops[index].copy()
+        crop = self.crops[index]
 
         # Per-sample deterministic randomness keeps reruns reproducible while
         # still giving each crop useful augmentation during training.
-        rng = random.Random(self.seed + index * 7919)
         if self.training:
+            rng = random.Random(self.seed + index * 7919)
             if rng.random() < 0.5:
                 crop = crop[:, ::-1].copy()
             if rng.random() < 0.35:
@@ -205,8 +205,10 @@ class FaceMaskDataset(Dataset):
                 matrix = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1.0)
                 crop = cv2.warpAffine(crop, matrix, (width, height), borderMode=cv2.BORDER_REFLECT_101)
 
-        rgb = crop.astype(np.float32) / 255.0
-        rgb = (rgb - MEAN) / STD
+        rgb = crop.astype(np.float32)
+        rgb /= 255.0
+        rgb -= MEAN
+        rgb /= STD
         tensor = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1))).float()
         label = torch.tensor(record.label, dtype=torch.long)
         if self.return_index:
@@ -265,8 +267,8 @@ def _metrics(model: nn.Module, loader: DataLoader, device: torch.device) -> dict
     with torch.inference_mode():
         for inputs, labels in loader:
             predictions = model(inputs.to(device)).argmax(dim=1).cpu().numpy()
-            for actual, predicted in zip(labels.numpy(), predictions):
-                confusion[int(actual), int(predicted)] += 1
+            pairs = labels.numpy() * len(CLASS_NAMES) + predictions
+            confusion += np.bincount(pairs, minlength=confusion.size).reshape(confusion.shape)
     per_class = []
     for index, class_name in enumerate(CLASS_NAMES):
         denominator = int(confusion[index].sum())
@@ -315,7 +317,7 @@ def train(args: argparse.Namespace) -> None:
 
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
     print(f"Training device: {device}", flush=True)
-    train_dataset = FaceMaskDataset(train_records, training=True, seed=args.seed)
+    train_dataset = FaceMaskDataset(train_records, training=not args.teacher, seed=args.seed, return_index=bool(args.teacher))
     validation_dataset = FaceMaskDataset(validation_records, training=False, seed=args.seed + 1)
     test_dataset = FaceMaskDataset(test_records, training=False, seed=args.seed + 2)
     teacher_targets: torch.Tensor | None = None
@@ -323,9 +325,8 @@ def train(args: argparse.Namespace) -> None:
         teacher_path = Path(args.teacher).resolve()
         if not teacher_path.is_file():
             raise FileNotFoundError(f"Teacher model not found: {teacher_path}")
-        teacher_dataset = FaceMaskDataset(train_records, training=False, seed=args.seed, return_index=True)
-        teacher_targets = _teacher_logits(teacher_path, teacher_dataset, args.batch_size)
-        train_dataset = FaceMaskDataset(train_records, training=True, seed=args.seed, return_index=True)
+        teacher_targets = _teacher_logits(teacher_path, train_dataset, args.batch_size)
+        train_dataset.training = True
         print(f"Loaded teacher logits from {teacher_path}", flush=True)
 
     train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=0)

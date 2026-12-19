@@ -13,7 +13,6 @@ htmlcov/
 
 training_data/
 backend/media/
-backend/facefinder/models/trained/
 
 *.pem
 *.key

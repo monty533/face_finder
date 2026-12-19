@@ -136,16 +136,18 @@ class GlassesDataset(Dataset):
         if image is None:
             raise RuntimeError(f"Unable to read {record.path}")
         crop = cv2.resize(eye_crop(image), (INPUT_SIZE, INPUT_SIZE), interpolation=cv2.INTER_AREA)
-        rng = random.Random(self.seed + index * 7919)
         if self.training:
+            rng = random.Random(self.seed + index * 7919)
             if rng.random() < 0.5:
                 crop = crop[:, ::-1].copy()
             if rng.random() < 0.25:
                 crop = cv2.convertScaleAbs(crop, alpha=rng.uniform(0.88, 1.12), beta=rng.uniform(-10, 10))
             if rng.random() < 0.10:
                 crop = cv2.GaussianBlur(crop, (3, 3), 0)
-        rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        normalized = (rgb - MEAN) / STD
+        normalized = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32)
+        normalized /= 255.0
+        normalized -= MEAN
+        normalized /= STD
         tensor = torch.from_numpy(np.ascontiguousarray(normalized.transpose(2, 0, 1))).float()
         return tensor, torch.tensor(float(record.label), dtype=torch.float32)
 
@@ -187,13 +189,11 @@ def evaluate_embeddings(
     threshold: float = 0.60,
 ) -> dict[str, object]:
     head.eval()
-    confusion = np.zeros((2, 2), dtype=np.int64)
     with torch.inference_mode():
         probabilities = torch.sigmoid(head(embeddings.to(device)).squeeze(1)).cpu().numpy()
         predictions = (probabilities >= threshold).astype(np.int64)
         actual = labels.numpy().astype(np.int64)
-        for truth, prediction in zip(actual, predictions):
-            confusion[truth, prediction] += 1
+        confusion = np.bincount(2 * actual + predictions, minlength=4).reshape(2, 2)
     per_class = np.diag(confusion) / np.maximum(1, confusion.sum(axis=1))
     return {
         "accuracy": float(np.trace(confusion) / max(1, confusion.sum())),
