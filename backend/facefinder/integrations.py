@@ -1053,7 +1053,11 @@ def _validate_capture_asset(
 
     if request_settings["capture_policy"]["checks"].get("face_mask"):
         try:
-            results["mask_detection"] = verify_mask_upload(upload, asset_type)
+            face_boxes = [
+                metric.get("face_box")
+                for metric in capture_checks.get("metrics", [])
+            ]
+            results["mask_detection"] = verify_mask_upload(upload, asset_type, face_boxes=face_boxes)
         except MaskDetectionError as error:
             logger.exception("verification_mask_detection_failed transaction_id=%s asset=%s", transaction_id, label)
             raise FaceApiError(str(error)) from error

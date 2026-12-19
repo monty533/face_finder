@@ -22,11 +22,14 @@ EXPOSED_CLASSES = frozenset({
 
 def _load_dependencies():
     try:
+        # pyrefly: ignore[missing-import]
         import cv2
+        # pyrefly: ignore[missing-import]
         import numpy as np
     except ImportError as error:
         raise NakednessDetectionError("Local nakedness detection dependencies are not installed.") from error
     try:
+        # pyrefly: ignore[missing-import]
         from nudenet import NudeDetector
     except ImportError as error:
         raise NakednessDetectionError("NudeNet is not installed on the server.") from error

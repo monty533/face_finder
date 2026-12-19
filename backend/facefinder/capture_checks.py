@@ -37,6 +37,7 @@ EYE_ASPECT_RATIO_MINIMUM = 0.16
 MOUTH_ASPECT_RATIO_MAXIMUM = 0.25
 VIDEO_SAMPLE_COUNT = 8
 VIDEO_FAILURE_RATIO = 0.25
+STRICT_EYE_FAILURE_RATIO = 0.15
 
 
 @lru_cache(maxsize=1)
@@ -182,6 +183,12 @@ def _frame_checks(frame, policy, face_mesh, hands, cv2):
     metrics.update({
         "center_x": round(center_x, 5),
         "center_y": round(center_y, 5),
+        "face_box": {
+            "left": round(left, 6),
+            "top": round(top, 6),
+            "right": round(right, 6),
+            "bottom": round(bottom, 6),
+        },
     })
 
     if checks.get("face_center_check") and (
@@ -207,12 +214,14 @@ def _frame_checks(frame, policy, face_mesh, hands, cv2):
         failures.append("face_upside_down")
 
     if checks.get("eyes_open_strict"):
-        eye_ratio = (
-            _aspect_ratio(landmarks, (33, 160, 158, 133, 153, 144), width, height)
-            + _aspect_ratio(landmarks, (263, 387, 385, 362, 380, 373), width, height)
-        ) / 2
-        metrics["eye_aspect_ratio"] = round(eye_ratio, 5)
-        if eye_ratio < EYE_ASPECT_RATIO_MINIMUM:
+        left_eye_ratio = _aspect_ratio(landmarks, (33, 160, 158, 133, 153, 144), width, height)
+        right_eye_ratio = _aspect_ratio(landmarks, (263, 387, 385, 362, 380, 373), width, height)
+        # Strict means both eyes must be open. Averaging allowed one closed eye
+        # to be hidden by the other eye's healthy aspect ratio.
+        metrics["left_eye_aspect_ratio"] = round(left_eye_ratio, 5)
+        metrics["right_eye_aspect_ratio"] = round(right_eye_ratio, 5)
+        metrics["eye_aspect_ratio"] = round(min(left_eye_ratio, right_eye_ratio), 5)
+        if min(left_eye_ratio, right_eye_ratio) < EYE_ASPECT_RATIO_MINIMUM:
             failures.append("eyes_open_strict")
 
     if checks.get("open_mouth"):
@@ -318,7 +327,12 @@ def verify_upload(upload, asset_type, policy):
             failures = [
                 failure
                 for failure, count in failures_by_code.items()
-                if failure in {"no_face", "multiple_faces"} or count > failure_limit
+                if failure in {"no_face", "multiple_faces"}
+                or (
+                    failure == "eyes_open_strict"
+                    and count > max(1, math.floor(len(frames) * STRICT_EYE_FAILURE_RATIO))
+                )
+                or (failure != "eyes_open_strict" and count > failure_limit)
             ]
         failures = list(dict.fromkeys(failures))
         passed_frames = sum(not result["failures"] for result in frame_results)

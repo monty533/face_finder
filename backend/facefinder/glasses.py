@@ -26,8 +26,11 @@ THRESHOLD = 0.60
 @lru_cache(maxsize=1)
 def _load_dependencies():
     try:
+        # pyrefly: ignore[missing-import]
         import cv2
+        # pyrefly: ignore[missing-import]
         import numpy as np
+        # pyrefly: ignore[missing-import]
         import onnxruntime
     except ImportError as error:
         raise GlassesDetectionError("Local glasses detection dependencies are not installed.") from error
