@@ -1,15 +1,23 @@
 """Local nakedness detection using NudeNet's bundled ONNX model."""
 
 import math
-import tempfile
 from functools import lru_cache
+from itertools import islice
+
+from .video_frames import sample_video
+from .vision_runtime import read_image
 
 
 class NakednessDetectionError(Exception):
     """Raised when the local nakedness detector cannot evaluate a capture."""
 
 
-DETECTION_THRESHOLD = 0.45
+# NudeNet can assign moderate scores to skin-colored clothing and blankets.
+# Require a stronger exposed-class prediction before rejecting a capture.
+DETECTION_THRESHOLD = 0.65
+VIDEO_UNSAFE_RATIO = 0.25
+VIDEO_BATCH_SIZE = 4
+MAX_VIDEO_DETECTIONS = 20
 EXPOSED_CLASSES = frozenset({
     "FEMALE_BREAST_EXPOSED",
     "FEMALE_GENITALIA_EXPOSED",
@@ -20,6 +28,7 @@ EXPOSED_CLASSES = frozenset({
 })
 
 
+@lru_cache(maxsize=1)
 def _load_dependencies():
     try:
         # pyrefly: ignore[missing-import]
@@ -44,100 +53,66 @@ def _load_detector(NudeDetector):
         raise NakednessDetectionError("The local nakedness detection model could not be loaded.") from error
 
 
-def _write_upload(upload, suffix):
-    temporary_file = tempfile.NamedTemporaryFile(suffix=suffix)
-    try:
-        if hasattr(upload, "chunks"):
-            for chunk in upload.chunks():
-                temporary_file.write(chunk)
-        else:
-            temporary_file.write(upload.read())
-        temporary_file.flush()
-        return temporary_file
-    except Exception:
-        temporary_file.close()
-        raise
+def _video_predictions(detector, frames):
+    """Process at most one batch at a time, even when frames is a generator."""
+    frames = iter(frames)
+    while batch := list(islice(frames, VIDEO_BATCH_SIZE)):
+        predictions = detector.detect_batch(batch, batch_size=VIDEO_BATCH_SIZE)
+        if len(predictions) != len(batch):
+            raise NakednessDetectionError("Nakedness detection returned incomplete video results.")
+        yield from predictions
 
 
-def _frame_detections(detector, frame):
-    try:
-        detections = detector.detect(frame)
-    except Exception as error:
-        raise NakednessDetectionError("Unable to evaluate nakedness in the captured media.") from error
-    return [
-        {
-            "class": str(item.get("class", "")),
-            "score": round(float(item.get("score", 0.0)), 4),
-            "box": item.get("box"),
-        }
-        for item in detections
-        if str(item.get("class", "")) in EXPOSED_CLASSES
-        and float(item.get("score", 0.0)) >= DETECTION_THRESHOLD
-    ]
-
-
-def _sample_video(upload, cv2):
-    temporary_file = _write_upload(upload, ".webm")
-    capture = cv2.VideoCapture(temporary_file.name)
-    if not capture.isOpened():
-        capture.release()
-        temporary_file.close()
-        raise NakednessDetectionError("Unable to read the captured video for nakedness detection.")
-
-    try:
-        total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        if total_frames > 0:
-            sample_count = min(8, max(3, total_frames))
-            indexes = sorted({
-                min(total_frames - 1, int(round(index * (total_frames - 1) / max(1, sample_count - 1))))
-                for index in range(sample_count)
-            })
-            for frame_index in indexes:
-                capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-                success, frame = capture.read()
-                if success and frame is not None:
-                    yield frame
-        else:
-            for _ in range(8):
-                success, frame = capture.read()
-                if not success or frame is None:
+def _summarize(predictions, *, video):
+    detections = []
+    frames_checked = unsafe_frames = 0
+    for items in predictions:
+        frames_checked += 1
+        unsafe = False
+        for item in items:
+            label = item.get("class")
+            if label not in EXPOSED_CLASSES:
+                continue
+            score = float(item.get("score", 0.0))
+            if score >= DETECTION_THRESHOLD:
+                unsafe = True
+                # The report is capped, but every frame still contributes a vote.
+                if video and len(detections) >= MAX_VIDEO_DETECTIONS:
                     break
-                yield frame
-    finally:
-        capture.release()
-        temporary_file.close()
+                detections.append({"class": label, "score": round(score, 4), "box": item.get("box")})
+        if unsafe:
+            unsafe_frames += 1
 
-
-def verify_upload(upload, asset_type):
-    """Detect exposed sensitive body parts in an image or sampled video."""
-    cv2, np, NudeDetector = _load_dependencies()
-    detector = _load_detector(NudeDetector)
-    upload.seek(0)
-
-    if asset_type == "image":
-        image = cv2.imdecode(np.frombuffer(upload.read(), dtype=np.uint8), cv2.IMREAD_COLOR)
-        if image is None:
-            raise NakednessDetectionError("The captured image could not be decoded for nakedness detection.")
-        detections = _frame_detections(detector, image)
-        return {
-            "engine": "nudenet",
-            "frames_checked": 1,
-            "unsafe_frames": 1 if detections else 0,
-            "is_naked": bool(detections),
-            "detections": detections,
-        }
-
-    frame_results = [_frame_detections(detector, frame) for frame in _sample_video(upload, cv2)]
-    if not frame_results:
+    if not frames_checked:
         raise NakednessDetectionError("No usable video frames were found for nakedness detection.")
-
-    unsafe_frames = sum(1 for detections in frame_results if detections)
-    minimum_unsafe_frames = max(1, math.ceil(len(frame_results) * 0.25))
-    all_detections = [item for detections in frame_results for item in detections]
+    minimum_unsafe_frames = math.ceil(frames_checked * VIDEO_UNSAFE_RATIO) if video else 1
     return {
         "engine": "nudenet",
-        "frames_checked": len(frame_results),
+        "frames_checked": frames_checked,
         "unsafe_frames": unsafe_frames,
         "is_naked": unsafe_frames >= minimum_unsafe_frames,
-        "detections": all_detections[:20],
+        "detections": detections,
     }
+
+
+def verify_upload(upload, asset_type, *, video_frames=None, image_frame=None):
+    """Detect exposed sensitive body parts in an image or sampled video."""
+    if asset_type not in ("image", "video"):
+        raise NakednessDetectionError("Unsupported capture type for nakedness detection.")
+    cv2, np, NudeDetector = _load_dependencies()
+    upload.seek(0)
+    try:
+        if asset_type == "image":
+            if image_frame is None:
+                image_frame = read_image(upload, cv2, np, NakednessDetectionError,
+                                         "The captured image could not be decoded for nakedness detection.")
+            detector = _load_detector(NudeDetector)
+            return _summarize([detector.detect(image_frame)], video=False)
+        if video_frames is None:
+            video_frames = sample_video(upload, cv2, NakednessDetectionError)
+        detector = _load_detector(NudeDetector)
+        return _summarize(_video_predictions(detector, video_frames), video=True)
+    except NakednessDetectionError:
+        raise
+    except Exception as error:
+        raise NakednessDetectionError("Unable to evaluate nakedness in the captured media.") from error

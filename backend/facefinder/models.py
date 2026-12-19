@@ -135,6 +135,12 @@ class IPVTransaction(models.Model):
         constraints = [
             models.UniqueConstraint(fields=("company", "transaction_id"), name="unique_company_transaction"),
         ]
+        indexes = [
+            models.Index(fields=["transaction_id"], name="ff_transaction_lookup"),
+            models.Index(
+                fields=["company", "status", "-created_at", "-transaction_pk"], name="ff_transaction_status_page",
+            ),
+        ]
         ordering = ["-created_at"]
 
 
@@ -162,6 +168,7 @@ class AuditLog(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [models.Index(fields=["company", "-created_at", "-audit_id"], name="ff_audit_page")]
 
 
 class VerificationRequest(models.Model):
@@ -217,3 +224,4 @@ class CreditLedger(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [models.Index(fields=["company", "-created_at", "-ledger_id"], name="ff_credit_page")]

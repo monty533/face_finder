@@ -1,8 +1,10 @@
 """Local liveness and anti-spoofing helpers."""
 
 import math
-import tempfile
 from functools import lru_cache
+
+from .video_frames import sample_video
+from .vision_runtime import read_image
 
 
 class LivenessError(Exception):
@@ -49,16 +51,16 @@ def _frame_result(DeepFace, frame):
     }
 
 
-def verify_upload(upload, asset_type):
+def verify_upload(upload, asset_type, *, video_frames=None, image_frame=None):
     """Run DeepFace anti-spoofing on one image or sampled video frames."""
     cv2, np, DeepFace = _load_dependencies()
     upload.seek(0)
 
     if asset_type == "image":
-        image = cv2.imdecode(np.frombuffer(upload.read(), dtype=np.uint8), cv2.IMREAD_COLOR)
-        if image is None:
-            raise LivenessError("Unable to read the captured image for liveness verification.")
-        result = _frame_result(DeepFace, image)
+        if image_frame is None:
+            image_frame = read_image(upload, cv2, np, LivenessError,
+                                     "Unable to read the captured image for liveness verification.")
+        result = _frame_result(DeepFace, image_frame)
         return {
             "engine": "deepface",
             "frames_checked": 1,
@@ -67,35 +69,8 @@ def verify_upload(upload, asset_type):
             "score": result["score"],
         }
 
-    extension = ".webm" if asset_type == "video" else ".bin"
-    with tempfile.NamedTemporaryFile(suffix=extension) as temporary_file:
-        for chunk in upload.chunks():
-            temporary_file.write(chunk)
-        temporary_file.flush()
-
-        capture = cv2.VideoCapture(temporary_file.name)
-        if not capture.isOpened():
-            capture.release()
-            raise LivenessError("Unable to read the captured video for liveness verification.")
-
-        total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        if total_frames <= 0:
-            total_frames = 12
-        sample_count = min(8, max(3, total_frames))
-        frame_indexes = sorted({
-            min(total_frames - 1, int(round(index * (total_frames - 1) / max(1, sample_count - 1))))
-            for index in range(sample_count)
-        })
-        results = []
-        try:
-            for frame_index in frame_indexes:
-                capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-                success, frame = capture.read()
-                if success and frame is not None:
-                    results.append(_frame_result(DeepFace, frame))
-        finally:
-            capture.release()
-
+    frames = video_frames if video_frames is not None else sample_video(upload, cv2, LivenessError)
+    results = [_frame_result(DeepFace, frame) for frame in frames]
     if not results:
         raise LivenessError("No usable frames were found for liveness verification.")
 

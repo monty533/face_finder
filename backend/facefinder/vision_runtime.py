@@ -3,9 +3,49 @@
 import logging
 import os
 from functools import lru_cache
+from itertools import islice
+
+from .video_frames import VIDEO_SAMPLE_COUNT
 
 
 logger = logging.getLogger(__name__)
+
+
+def read_image(upload, cv2, np, error_type, message):
+    """Decode a BGR image and leave the upload ready for storage."""
+    upload.seek(0)
+    try:
+        data = np.frombuffer(upload.read(), dtype=np.uint8)
+        image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+    except cv2.error as error:
+        raise error_type(message) from error
+    finally:
+        upload.seek(0)
+    if image is None:
+        raise error_type(message)
+    return image
+
+
+def classify_crops(session, crops, np, *, output_size):
+    """Run the v1 classifiers on bounded batches of same-size BGR crops."""
+    model_input = session.get_inputs()[0]
+    output_name = session.get_outputs()[0].name
+    batch_size = 1 if model_input.shape[0] == 1 else VIDEO_SAMPLE_COUNT
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)[:, None, None]
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)[:, None, None]
+    usable = (crop for crop in crops if crop is not None)
+    while batch := list(islice(usable, batch_size)):
+        height, width = batch[0].shape[:2]
+        tensor = np.empty((len(batch), 3, height, width), dtype=np.float32)
+        for index, crop in enumerate(batch):
+            tensor[index] = crop[:, :, ::-1].transpose(2, 0, 1)
+        tensor /= 255.0
+        tensor -= mean
+        tensor /= std
+        output = session.run([output_name], {model_input.name: tensor})[0]
+        if output.shape[0] != len(batch) or output.size != len(batch) * output_size:
+            raise ValueError("Classifier output does not match the input batch.")
+        yield from output.reshape(len(batch), output_size)
 
 
 def resolve_model_path(environment_name, default_path):

@@ -361,6 +361,11 @@ def _validate_capture_modes(capture_image, capture_video):
         raise FaceApiError("Enable image capture or video capture.")
 
 
+def _validate_video_auto_capture(capture_video, video_with_auto_capture):
+    if video_with_auto_capture and not capture_video:
+        raise FaceApiError("video_with_auto_capture requires capture_video to be enabled.")
+
+
 def _first_value(source, *keys, default=None):
     for key in keys:
         if key in source:
@@ -460,6 +465,7 @@ def _request_settings(payload, credential):
         "capture_policy": capture_policy,
     }
     _validate_capture_modes(settings_data["capture_image"], settings_data["capture_video"])
+    _validate_video_auto_capture(settings_data["capture_video"], settings_data["video_with_auto_capture"])
     settings_data["credit_type"] = _credit_type_from_settings(settings_data)
     settings_data["video_time"] = _video_time(settings_data["video_time"], credential.video_time, settings_data["capture_video"])
     logger.debug(
@@ -493,6 +499,7 @@ def _saved_request_settings(transaction, credential):
         ),
         credential.auto_capture,
     )
+    _validate_video_auto_capture(capture_video, auto_capture)
     return {
         "check_location": _boolean(saved_settings.get("check_location"), credential.check_location),
         "location_to_check": normalize_location_policy(saved_settings.get("location_to_check", credential.location_to_check)),
@@ -925,6 +932,8 @@ def _validate_capture_asset(
 ):
     """Run every enabled backend validation against one submitted asset."""
     results = {}
+    # Only JSON metrics go into results. Pixels stay local to this asset.
+    frames = []
     checks = request_settings["capture_policy"]["checks"]
     enabled_checks = {
         **{name: bool(value) for name, value in checks.items()},
@@ -943,16 +952,13 @@ def _validate_capture_asset(
     upload.seek(0)
 
     try:
-        if asset_type == MediaAsset.IMAGE:
-            results["capture_checks"] = verify_image_capture_checks_upload(
-                upload,
-                request_settings["capture_policy"],
-            )
-        else:
-            results["capture_checks"] = verify_video_capture_checks_upload(
-                upload,
-                request_settings["capture_policy"],
-            )
+        verify_checks = (
+            verify_image_capture_checks_upload if asset_type == MediaAsset.IMAGE
+            else verify_video_capture_checks_upload
+        )
+        results["capture_checks"] = verify_checks(
+            upload, request_settings["capture_policy"], sampled_frames=frames,
+        )
     except CaptureChecksError as error:
         logger.exception("verification_capture_checks_failed transaction_id=%s asset=%s", transaction_id, label)
         raise FaceApiError(str(error)) from error
@@ -978,29 +984,37 @@ def _validate_capture_asset(
         logger.debug(
             "verification_video_expression_checks_completed transaction_id=%s "
             "eyes_open_enabled=%s open_mouth_enabled=%s frames=%s "
-            "failed_frames=%s failures=%s",
+            "eyes_open_frames=%s eyes_open_failed_frames=%s failed_frames=%s failures=%s",
             transaction_id,
             bool(checks.get("eyes_open_strict")),
             bool(checks.get("open_mouth")),
             len(video_metrics),
+            capture_checks.get("eyes_open_frames_checked", 0),
+            capture_checks.get("eyes_open_failed_frames", 0),
             capture_checks.get("failed_frames", {}),
             capture_checks["failures"],
         )
     logger.info(
-        "verification_capture_checks_completed transaction_id=%s asset=%s engine=%s frames=%s passed_frames=%s failures=%s",
+        "verification_capture_checks_completed transaction_id=%s asset=%s engine=%s frames=%s "
+        "passed_frames=%s eyes_open_frames=%s eyes_open_failed_frames=%s failures=%s",
         transaction_id,
         label,
         capture_checks["engine"],
         capture_checks["frames_checked"],
         capture_checks["passed_frames"],
+        capture_checks.get("eyes_open_frames_checked", 0),
+        capture_checks.get("eyes_open_failed_frames", 0),
         capture_checks["failures"],
     )
     if capture_checks["failures"]:
         raise FaceApiError(capture_checks["message"])
 
+    frame_args = {"image_frame": frames[0]} if asset_type == MediaAsset.IMAGE else {"video_frames": frames}
+    face_boxes = [metric.get("face_box") for metric in capture_checks.get("metrics", [])]
+
     if request_settings["nakedness_detection"]:
         try:
-            results["nakedness_detection"] = verify_nakedness_upload(upload, asset_type)
+            results["nakedness_detection"] = verify_nakedness_upload(upload, asset_type, **frame_args)
         except NakednessDetectionError as error:
             logger.exception("verification_nakedness_detection_failed transaction_id=%s asset=%s", transaction_id, label)
             raise FaceApiError(str(error)) from error
@@ -1008,20 +1022,25 @@ def _validate_capture_asset(
             upload.seek(0)
         nakedness_result = results["nakedness_detection"]
         logger.info(
-            "verification_nakedness_checked transaction_id=%s asset=%s engine=%s frames=%s unsafe_frames=%s is_naked=%s",
+            "verification_nakedness_checked transaction_id=%s asset=%s engine=%s frames=%s "
+            "unsafe_frames=%s is_naked=%s detections=%s",
             transaction_id,
             label,
             nakedness_result["engine"],
             nakedness_result["frames_checked"],
             nakedness_result["unsafe_frames"],
             nakedness_result["is_naked"],
+            [
+                {"class": item["class"], "score": item["score"]}
+                for item in nakedness_result.get("detections", [])
+            ],
         )
         if nakedness_result["is_naked"]:
             raise FaceApiError("Nakedness detected. Please ensure the capture is appropriate and try again.")
 
     if checks.get("spoofing"):
         try:
-            results["anti_spoofing"] = verify_upload(upload, asset_type)
+            results["anti_spoofing"] = verify_upload(upload, asset_type, **frame_args)
         except LivenessError as error:
             logger.exception("verification_liveness_failed transaction_id=%s asset=%s", transaction_id, label)
             raise FaceApiError(str(error)) from error
@@ -1051,13 +1070,11 @@ def _validate_capture_asset(
                 liveness_result.get("score"),
             )
 
-    if request_settings["capture_policy"]["checks"].get("face_mask"):
+    if checks.get("face_mask"):
         try:
-            face_boxes = [
-                metric.get("face_box")
-                for metric in capture_checks.get("metrics", [])
-            ]
-            results["mask_detection"] = verify_mask_upload(upload, asset_type, face_boxes=face_boxes)
+            results["mask_detection"] = verify_mask_upload(
+                upload, asset_type, face_boxes=face_boxes, **frame_args,
+            )
         except MaskDetectionError as error:
             logger.exception("verification_mask_detection_failed transaction_id=%s asset=%s", transaction_id, label)
             raise FaceApiError(str(error)) from error
@@ -1080,7 +1097,9 @@ def _validate_capture_asset(
 
     if checks.get("glasses_detection"):
         try:
-            results["glasses_detection"] = verify_glasses_upload(upload, asset_type)
+            results["glasses_detection"] = verify_glasses_upload(
+                upload, asset_type, face_boxes=face_boxes, **frame_args,
+            )
         except GlassesDetectionError as error:
             logger.exception("verification_glasses_detection_failed transaction_id=%s asset=%s", transaction_id, label)
             raise FaceApiError(str(error)) from error
@@ -1088,12 +1107,16 @@ def _validate_capture_asset(
             upload.seek(0)
         glasses_result = results["glasses_detection"]
         logger.info(
-            "verification_glasses_checked transaction_id=%s asset=%s engine=%s frames=%s detected_frames=%s is_glasses=%s",
+            "verification_glasses_checked transaction_id=%s asset=%s engine=%s frames=%s "
+            "detected_frames=%s required_frames=%s probability=%.4f threshold=%.2f is_glasses=%s",
             transaction_id,
             label,
             glasses_result["engine"],
             glasses_result["frames_checked"],
             glasses_result["detected_frames"],
+            glasses_result["required_frames"],
+            glasses_result["probability"],
+            glasses_result["threshold"],
             glasses_result["is_glasses"],
         )
         if glasses_result["is_glasses"]:
@@ -1101,7 +1124,7 @@ def _validate_capture_asset(
 
     if request_settings["gender_check"]:
         try:
-            results["gender_check"] = verify_gender_check_upload(upload, asset_type)
+            results["gender_check"] = verify_gender_check_upload(upload, asset_type, **frame_args)
         except GenderCheckError as error:
             logger.exception("verification_gender_check_failed transaction_id=%s asset=%s", transaction_id, label)
             raise FaceApiError(str(error)) from error
@@ -1121,7 +1144,7 @@ def _validate_capture_asset(
 
     if request_settings["age_check"]:
         try:
-            results["age_check"] = verify_age_check_upload(upload, asset_type)
+            results["age_check"] = verify_age_check_upload(upload, asset_type, **frame_args)
         except AgeCheckError as error:
             logger.exception("verification_age_check_failed transaction_id=%s asset=%s", transaction_id, label)
             raise FaceApiError(str(error)) from error

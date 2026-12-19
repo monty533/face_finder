@@ -2,6 +2,7 @@ import base64
 import hashlib
 import logging
 
+# pyrefly: ignore[missing-import]
 from django.conf import settings
 
 
@@ -9,6 +10,7 @@ logger = logging.getLogger(__name__)
 
 
 def _fernet():
+    # pyrefly: ignore[missing-import]
     from cryptography.fernet import Fernet
 
     configured_key = getattr(settings, "CREDENTIAL_ENCRYPTION_KEY", "")

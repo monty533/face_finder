@@ -13,6 +13,9 @@ import os
 from pathlib import Path
 import threading
 
+from .video_frames import sample_indices, sample_video
+from .vision_runtime import read_image
+
 try:  # pragma: no cover - Windows fallback is covered by the thread lock
     import fcntl
 except ImportError:  # pragma: no cover
@@ -22,6 +25,22 @@ except ImportError:  # pragma: no cover
 logger = logging.getLogger(__name__)
 _thread_locks = {}
 _thread_locks_guard = threading.Lock()
+MAX_ATTRIBUTE_FRAMES = 5
+
+
+def attribute_frames(upload, asset_type, cv2, np, error_type, attribute, *, image_frame=None, video_frames=None):
+    """Reuse the validated capture, sampling across the full video for reporting."""
+    if asset_type == "image":
+        if image_frame is None:
+            image_frame = read_image(
+                upload, cv2, np, error_type, f"The image could not be decoded for {attribute} check."
+            )
+        return [image_frame]
+    if asset_type != "video":
+        raise error_type(f"Unsupported capture type for {attribute} check.")
+    if video_frames is None:
+        video_frames = sample_video(upload, cv2, error_type)
+    return [video_frames[i] for i in sample_indices(len(video_frames), MAX_ATTRIBUTE_FRAMES)]
 
 
 def _thread_lock(model_name):

@@ -20,6 +20,7 @@ from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
+from django.db.models import Count, Q
 from django.http import HttpResponseRedirect, JsonResponse, StreamingHttpResponse
 from django.utils.dateparse import parse_date
 from django.utils import timezone
@@ -242,7 +243,10 @@ def request_value(data, *keys, default=None):
 
 
 def current_member(request):
-    return CompanyMember.objects.select_related("company", "user").filter(user=request.user, is_active=True).first()
+    member = CompanyMember.objects.select_related("company").filter(user=request.user, is_active=True).first()
+    if member:
+        member.user = request.user
+    return member
 
 
 def can_manage_company(member):
@@ -340,7 +344,14 @@ def create_generated_credential(company):
 
 
 def ensure_company_credential(company):
-    return company.credentials.order_by("credential_id").first() or create_generated_credential(company)
+    credentials = company.credentials.order_by("credential_id")
+    credential = credentials.first()
+    if credential:
+        return credential
+    # A summary and a credentials request can arrive together on first use.
+    with transaction.atomic():
+        Company.objects.select_for_update().only("pk").get(pk=company.pk)
+        return credentials.first() or create_generated_credential(company)
 
 
 def create_company_username(slug):
@@ -476,9 +487,11 @@ def verification_qr_events_view(request, transaction_id):
         deadline = system_time.monotonic() + settings.QR_EVENT_STREAM_MAX_SECONDS
         last_keepalive = system_time.monotonic()
         while system_time.monotonic() < deadline:
-            verification = VerificationRequest.objects.select_related("transaction").filter(
-                transaction__transaction_id=transaction_id,
-            ).first()
+            verification = (
+                VerificationRequest.objects.select_related("transaction")
+                .only("qr_opened_at", "qr_expires_at", "transaction__status")
+                .filter(transaction__transaction_id=transaction_id).first()
+            )
             if not verification or not verification.transaction:
                 yield "event: invalid\ndata: {}\n\n"
                 return
@@ -829,15 +842,21 @@ def summary(request):
         logger.warning("dashboard_summary_failed reason=no_active_membership user_id=%s", request.user.pk)
         return JsonResponse({"detail": "No active company membership."}, status=403)
     company = member.company
-    ensure_company_credential(company)
+    credential_counts = company.credentials.aggregate(total=Count("pk"), active=Count("pk", filter=Q(is_active=True)))
+    if not credential_counts["total"]:
+        ensure_company_credential(company)
+        credential_counts["active"] = company.credentials.filter(is_active=True).count()
+    transaction_counts = company.transactions.aggregate(
+        transactions=Count("pk"),
+        captured=Count("pk", filter=Q(status=IPVTransaction.CAPTURED)),
+        initiated=Count("pk", filter=Q(status=IPVTransaction.INITIATED)),
+    )
     logger.debug("dashboard_summary_loaded company_id=%s", company.company_id)
     return JsonResponse({
         "company": company_data(company),
         "members": company.members.filter(is_active=True).count(),
-        "credentials": company.credentials.filter(is_active=True).count(),
-        "transactions": company.transactions.count(),
-        "captured": company.transactions.filter(status=IPVTransaction.CAPTURED).count(),
-        "initiated": company.transactions.filter(status=IPVTransaction.INITIATED).count(),
+        "credentials": credential_counts["active"],
+        **transaction_counts,
         "face_verification_credits": company.face_verification_credits,
         "video_verification_credits": company.video_verification_credits,
     })
@@ -854,6 +873,10 @@ def credits(request):
     company = member.company
     ledger_entries = (
         CreditLedger.objects.select_related("transaction", "member")
+        .only(
+            "ledger_id", "credit_type", "action", "amount", "balance_after", "metadata", "created_at",
+            "transaction__transaction_id", "member__first_name", "member__last_name",
+        )
         .filter(company=company)
         .order_by("-created_at", "-ledger_id")[:50]
     )
@@ -954,7 +977,10 @@ def members(request):
 
     if request.method == "GET":
         logger.debug("members_list_loaded company_id=%s", member.company.company_id)
-        return JsonResponse({"members": [member_data(item) for item in member.company.members.select_related("user").all()]})
+        items = member.company.members.select_related("user").only(
+            "member_id", "company_id", "first_name", "last_name", "phone", "role", "is_active", "created_at", "user__email",
+        )
+        return JsonResponse({"members": [member_data(item) for item in items]})
 
     if not can_manage_company(member):
         logger.warning("member_creation_rejected reason=insufficient_role member_id=%s role=%s", member.member_id, member.role)
@@ -1010,10 +1036,12 @@ def credentials(request):
         return JsonResponse({"detail": "No active company membership."}, status=403)
 
     if request.method == "GET":
-        ensure_company_credential(member.company)
-        items = member.company.credentials.all()
         can_view_secret = can_manage_company(member)
-        logger.debug("credentials_list_loaded company_id=%s count=%s role=%s", member.company.company_id, items.count(), member.role)
+        credentials = member.company.credentials.all()
+        if not can_view_secret:
+            credentials = credentials.defer("client_secret_encrypted")
+        items = list(credentials) or [ensure_company_credential(member.company)]
+        logger.debug("credentials_list_loaded company_id=%s count=%s role=%s", member.company.company_id, len(items), member.role)
         return JsonResponse({"credentials": [credential_data(item, include_secret=can_view_secret) for item in items]})
 
     if not can_manage_company(member):
@@ -1034,6 +1062,8 @@ def credentials(request):
     )
     if not credential.capture_image and not credential.capture_video:
         return JsonResponse({"detail": "Enable image capture or video capture."}, status=400)
+    if credential.auto_capture and not credential.capture_video:
+        return JsonResponse({"detail": "video_with_auto_capture requires capture_video to be enabled."}, status=400)
     credential.check_location = boolean(request_value(request.data, "check_location"))
     credential.check_spoofing = boolean(request_value(request.data, "check_spoofing", "spoofing_detection"))
     credential.glasses_detection = boolean(request_value(request.data, "glasses_detection"))
@@ -1161,7 +1191,7 @@ def transactions(request):
     if not member:
         logger.warning("transactions_request_failed reason=no_active_membership user_id=%s", request.user.pk)
         return JsonResponse({"detail": "No active company membership."}, status=403)
-    queryset = member.company.transactions.order_by("-created_at", "-transaction_pk")
+    queryset = member.company.transactions.defer("raw_data").order_by("-created_at", "-transaction_pk")
     status = text(request.query_params.get("status"))
     if status in {IPVTransaction.INITIATED, IPVTransaction.CAPTURED, IPVTransaction.FAILED}:
         queryset = queryset.filter(status=status)
@@ -1206,7 +1236,11 @@ def audit_logs(request):
     except (TypeError, ValueError):
         requested_page, page_size = 1, 10
 
-    queryset = member.company.audit_logs.select_related("member", "member__user").order_by("-created_at", "-audit_id")
+    queryset = (
+        member.company.audit_logs.select_related("member__user")
+        .only("audit_id", "company_id", "action", "status", "created_at", "member__user__email")
+        .order_by("-created_at", "-audit_id")
+    )
     total = queryset.count()
     page_count = max(1, (total + page_size - 1) // page_size)
     page = min(requested_page, page_count)

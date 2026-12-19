@@ -7,9 +7,8 @@ made.
 """
 
 from functools import lru_cache
-import tempfile
 
-from .deepface_runtime import get_deepface
+from .deepface_runtime import attribute_frames, get_deepface
 
 
 class GenderCheckError(Exception):
@@ -17,7 +16,6 @@ class GenderCheckError(Exception):
 
 
 GENDER_CONFIDENCE_THRESHOLD = 60.0
-MAX_VIDEO_FRAMES = 5
 
 
 @lru_cache(maxsize=1)
@@ -115,65 +113,24 @@ def _result_from_scores(scores, frames_checked, detected_frames):
     }
 
 
-def _verify_image(upload):
-    cv2, np, deepface = _dependencies()
-    data = upload.read()
-    image = cv2.imdecode(np.frombuffer(data, dtype="uint8"), cv2.IMREAD_COLOR)
-    if image is None:
-        raise GenderCheckError("The image could not be decoded for gender check.")
-    analyzed = _analyze_frame(image, deepface)
-    if not analyzed:
-        raise GenderCheckError("No face was detected for gender check.")
-    _, _, scores = analyzed
-    return _result_from_scores(scores, 1, 1)
-
-
-def _verify_video(upload):
-    cv2, _, deepface = _dependencies()
-    content_type = str(getattr(upload, "content_type", "") or "").lower()
-    suffix = {
-        "video/mp4": ".mp4",
-        "video/quicktime": ".mov",
-        "video/webm": ".webm",
-    }.get(content_type, ".webm")
-    with tempfile.NamedTemporaryFile(suffix=suffix) as temporary_file:
-        for chunk in upload.chunks():
-            temporary_file.write(chunk)
-        temporary_file.flush()
-        capture = cv2.VideoCapture(temporary_file.name)
-        if not capture.isOpened():
-            raise GenderCheckError("The video could not be opened for gender check.")
-        total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        frame_step = max(1, total_frames // MAX_VIDEO_FRAMES) if total_frames else 1
-        frame_index = 0
-        checked = 0
-        detected = 0
-        scores = {"male": 0.0, "female": 0.0}
-        while checked < MAX_VIDEO_FRAMES:
-            success, frame = capture.read()
-            if not success:
-                break
-            if frame_index % frame_step == 0:
-                checked += 1
-                analyzed = _analyze_frame(frame, deepface)
-                if analyzed:
-                    detected += 1
-                    scores["male"] += analyzed[2]["male"]
-                    scores["female"] += analyzed[2]["female"]
-            frame_index += 1
-        capture.release()
-    if not detected:
-        raise GenderCheckError("No face was detected for gender check.")
-    return _result_from_scores(scores, checked, detected)
-
-
-def verify_upload(upload, asset_type):
+def verify_upload(upload, asset_type, *, image_frame=None, video_frames=None):
     """Classify the most prominent face in an image or sampled video frames."""
     try:
-        if asset_type == "image":
-            return _verify_image(upload)
-        if asset_type == "video":
-            return _verify_video(upload)
-        raise GenderCheckError("Unsupported capture type for gender check.")
+        cv2, np, deepface = _dependencies()
+        frames = attribute_frames(
+            upload, asset_type, cv2, np, GenderCheckError, "gender",
+            image_frame=image_frame, video_frames=video_frames,
+        )
+        detected = 0
+        scores = {"male": 0.0, "female": 0.0}
+        for frame in frames:
+            analyzed = _analyze_frame(frame, deepface)
+            if analyzed:
+                detected += 1
+                scores["male"] += analyzed[2]["male"]
+                scores["female"] += analyzed[2]["female"]
+        if not detected:
+            raise GenderCheckError("No face was detected for gender check.")
+        return _result_from_scores(scores, len(frames), detected)
     finally:
         upload.seek(0)

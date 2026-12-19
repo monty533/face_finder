@@ -8,9 +8,13 @@ import time
 import uuid
 from datetime import datetime, timezone as datetime_timezone
 
+# pyrefly: ignore[missing-import]
 from django.conf import settings
+# pyrefly: ignore[missing-import]
 from django.contrib.auth import get_user_model
+# pyrefly: ignore[missing-import]
 from rest_framework.authentication import BaseAuthentication, get_authorization_header
+# pyrefly: ignore[missing-import]
 from rest_framework.exceptions import AuthenticationFailed
 
 from .models import RevokedJWT
