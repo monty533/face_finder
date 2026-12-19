@@ -37,6 +37,13 @@ from .security import decrypt_client_secret, encrypt_client_secret
 logger = logging.getLogger(__name__)
 
 
+def verification_frontend_origin(request):
+    """Resolve the verification UI origin for local and deployed environments."""
+    if settings.DEBUG:
+        return "http://localhost:5173"
+    return request.build_absolute_uri("/").rstrip("/")
+
+
 def text(value):
     return value.strip() if isinstance(value, str) else ""
 
@@ -414,7 +421,7 @@ def initiate_request_view(request):
         logger.warning("initiate_request_rejected reason=missing_token")
         return JsonResponse({"detail": "token header is required."}, status=401)
     logger.info("initiate_request_received")
-    verification_origin = settings.VERIFICATION_FRONTEND_URL or request.build_absolute_uri("/").rstrip("/")
+    verification_origin = verification_frontend_origin(request)
     return direct_face_api_response(request, lambda: initiate_request(token, request.data, verification_origin))
 
 
@@ -461,7 +468,7 @@ def transaction_information_view(request, transaction_id):
 @authentication_classes([])
 @permission_classes([AllowAny])
 def generate_verification_qr_view(request, transaction_id):
-    verification_origin = settings.VERIFICATION_FRONTEND_URL or request.build_absolute_uri("/").rstrip("/")
+    verification_origin = verification_frontend_origin(request)
     try:
         data = generate_verification_qr(transaction_id, verification_origin)
     except FaceApiError as error:
@@ -573,7 +580,7 @@ def capture_verification_view(request, transaction_id):
     else:
         logger.debug("verification_webhook_skipped transaction_id=%s reason=disabled", transaction_id)
 
-    verification_origin = settings.VERIFICATION_FRONTEND_URL or request.build_absolute_uri("/").rstrip("/")
+    verification_origin = verification_frontend_origin(request)
     try:
         target = verification_redirect(transaction_id, verification_origin)
     except FaceApiError as error:
